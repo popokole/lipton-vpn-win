@@ -12,22 +12,43 @@ import { useNow } from '../lib/time.js'
 
 const MAX_NODES = 6
 
-function statusModel(remote, servers) {
+function statusModel(remote, servers, now) {
   const local = (Array.isArray(servers) ? servers : [])
-  const pings = local.map(s => s.ping).filter(v => v != null)
+  const incomplete = local.filter(s => s.vpnTest === 'incomplete').length
+  const unavailable = local.filter(s => s.vpnTest === 'unavailable').length
+  const passed = s => s.ping != null && s.vpnTest !== 'incomplete' && s.vpnTest !== 'unavailable'
+  const pings = local.filter(passed).map(s => s.ping)
   const avgPing = pings.length ? Math.round(pings.reduce((a, b) => a + b, 0) / pings.length) : null
-  const list = remote?.servers?.length
+  // Публичный статус и проверка VPN на этом компьютере могут различаться.
+  const fromService = !!remote?.servers?.length
+  const list = fromService
     ? remote.servers.map(s => ({ name: s.name, country: s.country, up: s.status === 'up', unknown: s.status === 'unknown', auto: isAutoBalance(s.name) }))
-    : local.map(s => ({ name: splitRemark(s.remark).title, country: flagCode(s.remark), up: s.ping != null, unknown: s.ping == null, auto: isAutoBalance(s.remark) }))
+    : local.map(s => {
+      const name = splitRemark(s.remark).title
+      const partial = s.vpnTest === 'incomplete'
+      const failed = s.vpnTest === 'unavailable'
+      return {
+        name, country: flagCode(s.remark), auto: isAutoBalance(s.remark),
+        up: passed(s), unknown: s.ping == null && !failed && !partial, partial,
+        hint: partial ? `${name} — неполная загрузка` : failed ? `${name} — нет ответа по HTTPS` : name,
+      }
+    })
   const known = list.filter(s => !s.unknown)
   const upCount = list.filter(s => s.up).length
+  const localIssues = !fromService && (incomplete > 0 || unavailable > 0)
   let level = 'ok'
-  let title = 'Все серверы работают'
+  let title = incomplete || unavailable ? 'Серверы в сети' : 'Все серверы работают'
   if (!list.length) { level = 'unknown'; title = 'Статус неизвестен' }
-  else if (known.length && upCount === 0) { level = 'bad'; title = 'Серверы недоступны' }
+  else if (localIssues) {
+    level = upCount || incomplete ? 'warn' : 'bad'
+    title = 'Проверка VPN'
+  } else if (known.length && upCount === 0) { level = 'bad'; title = 'Серверы недоступны' }
   else if (known.length && upCount < known.length) { level = 'warn'; title = 'Часть серверов недоступна' }
   else if (!known.length) { level = 'unknown'; title = 'Статус уточняется' }
-  return { list, upCount, total: list.length, avgPing, level, title, updatedAt: remote?.updated_at || null }
+  const summary = localIssues ? `${upCount} из ${known.length} без ошибок`
+    : list.length ? `${upCount} из ${list.length} в сети` : ''
+  const source = fromService ? agoLabel(remote.updated_at, now) || 'по данным сервиса' : 'из вашей сети'
+  return { list, summary, avgPing, level, title, incomplete, unavailable, source }
 }
 
 function StatusStrip({ servers }) {
@@ -45,10 +66,10 @@ function StatusStrip({ servers }) {
     return () => { alive = false; clearInterval(id) }
   }, [])
 
-  const m = statusModel(remote, servers)
+  const m = statusModel(remote, servers, now)
   const nodes = m.list.slice(0, MAX_NODES)
   const sub = [
-    m.total ? `${m.upCount} из ${m.total} в сети` : '',
+    m.summary,
     m.avgPing != null ? `средний пинг ${m.avgPing} мс` : '',
   ].filter(Boolean).join(' · ')
 
@@ -56,7 +77,7 @@ function StatusStrip({ servers }) {
     <Glass edge className={`news-status news-status--${m.level} ui-rise`} style={{ '--i': 1 }} aria-label="Статус серверов">
       <div className="news-status-head">
         <span className="bt-title"><Icon name="pulse" size={14} stroke={2} /><span>Статус серверов</span></span>
-        <span className="bt-meta">{loaded ? (m.updatedAt ? agoLabel(m.updatedAt, now) : 'по пингу из вашей сети') : 'обновляем…'}</span>
+        <span className="bt-meta">{loaded ? m.source : 'обновляем…'}</span>
       </div>
       <div className="news-status-body">
         <div className="news-status-sum">
@@ -64,6 +85,8 @@ function StatusStrip({ servers }) {
           <div className="news-status-text">
             <span className="news-status-title">{m.title}</span>
             {sub && <span className="news-status-sub num">{sub}</span>}
+            {m.incomplete > 0 && <span className="bt-note bt-note--warn">У вас · неполная загрузка ({m.incomplete})</span>}
+            {m.unavailable > 0 && <span className="bt-note bt-note--bad">У вас · нет ответа по HTTPS ({m.unavailable})</span>}
           </div>
         </div>
         {nodes.length > 0 && <span className="news-status-div" aria-hidden="true" />}
@@ -71,8 +94,8 @@ function StatusStrip({ servers }) {
           <div className="news-nodes">
             <span className="news-nodes-line" aria-hidden="true" />
             {nodes.map((n, i) => (
-              <span key={`${n.name}-${i}`} className={`news-node${n.up ? '' : n.unknown ? ' is-unknown' : ' is-down'}`} title={n.name}>
-                <i className="news-node-dot" aria-hidden="true" />
+              <span key={`${n.name}-${i}`} className={`news-node${n.up || n.partial ? '' : n.unknown ? ' is-unknown' : ' is-down'}`} title={n.hint || n.name}>
+                <i className="news-node-dot" aria-hidden="true" style={n.partial ? { '--dot': 'var(--orange)' } : undefined} />
                 <Flag code={n.country} auto={n.auto} size={24} />
                 <span className="news-node-name">{n.auto ? 'Авто-баланс' : n.name}</span>
               </span>

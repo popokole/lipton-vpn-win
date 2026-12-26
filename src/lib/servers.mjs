@@ -39,10 +39,17 @@ export function defaultServer(servers, preferredId) {
   const list = Array.isArray(servers) ? servers : []
   const preferred = preferredId && list.find(s => s.id === preferredId)
   if (preferred) return preferred
-  const auto = list.find(s => isAutoBalance(s.remark))
+  const available = list.filter(s => s.vpnTest !== 'incomplete' && s.vpnTest !== 'unavailable')
+  const auto = available.find(s => isAutoBalance(s.remark))
   if (auto) return auto
-  const pinged = list.filter(s => typeof s.ping === 'number' && s.vpnTest !== 'incomplete').sort((a, b) => a.ping - b.ping)
-  return pinged[0] || list[0] || null
+  const pinged = available.filter(s => typeof s.ping === 'number').sort((a, b) => a.ping - b.ping)
+  return pinged[0] || available[0] || list[0] || null
+}
+
+export function canBackUp(server, current) {
+  const host = s => String(s?.address || '').trim().toLowerCase().replace(/\.$/, '').replace(/^\[(.*)\]$/, '$1')
+  if (!host(server) || server.vpnTest === 'unavailable' || server.vpnTest === 'incomplete') return false
+  return !current || (current.subId === server.subId && current.id !== server.id && host(server) !== host(current))
 }
 
 // Серверы тарифа «Обход глушилок» (с маскировкой трафика) — по названию.

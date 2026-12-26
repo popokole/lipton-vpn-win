@@ -2,6 +2,7 @@ import { Checkbox, IconButton, LinkButton, RowButton } from '../components/ui/Pr
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Glass, Segmented, Button, Icon, Switch, Progress, ConfirmDialog } from '../components/ui'
 import { daysWord, rub, fmtMinSec } from '../lib/plan.mjs'
+import { canBackUp } from '../lib/servers.mjs'
 import { sinceLabel, initialOf, domainsWord, domainName, cancelWarning } from '../lib/settings.mjs'
 
 // Настройки (макеты new-pc-settings-full / -play): на ПК в них же профиль.
@@ -604,13 +605,13 @@ export default function SettingsPage({
                 onChange={setPref('autoConnect', v => window.api?.setAutoConnect?.(v))}
               />
               <Row icon="activity" title="Резервный сервер"
-                sub="Xray · после двух неудачных попыток. Нужен другой адрес в той же подписке.">
+                sub="После двух неудачных попыток. Выберите доступный сервер с другим адресом из той же подписки.">
                 <select aria-label="Резервный сервер" value={backup} onChange={chooseBackup}
                   style={{ marginTop: 8, maxWidth: '100%', padding: '6px 8px', borderRadius: 8, font: 'inherit', colorScheme: 'light dark' }}>
                   <option value="">Не переключать</option>
                   {servers.map(server => (
                     <option key={server.id} value={server.id}
-                      disabled={!!activeServer && (server.subId !== activeServer.subId || server.address === activeServer.address)}>
+                      disabled={!canBackUp(server, activeServer)}>
                       {server.remark || server.address}
                     </option>
                   ))}

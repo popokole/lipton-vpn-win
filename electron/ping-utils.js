@@ -18,10 +18,12 @@ function endpointKey(server) {
 
 /**
  * @param {object[]} servers серверы подписки
- * @param {(server: object) => Promise<number|null>} measureOnce один замер, мс или null
+ * @param {(server: object, signal?: AbortSignal) => Promise<number|null>} measureOnce один замер, мс или null
+ * @param {{samples?: number, concurrency?: number, signal?: AbortSignal}} [options]
  * @returns {Promise<Object<string, number|null>>} id сервера → мс | null
  */
-async function measureServers(servers, measureOnce, { samples = SAMPLES, concurrency = CONCURRENCY } = {}) {
+async function measureServers(servers, measureOnce, { samples = SAMPLES, concurrency = CONCURRENCY, signal } = {}) {
+  signal?.throwIfAborted()
   const groups = new Map()
   for (const s of servers || []) {
     const key = endpointKey(s)
@@ -30,20 +32,23 @@ async function measureServers(servers, measureOnce, { samples = SAMPLES, concurr
   }
 
   const results = new Map()
-  const queue = [...groups.entries()]
+  const queue = groups.entries()
   const worker = async () => {
-    for (let item = queue.shift(); item; item = queue.shift()) {
-      const [key, list] = item
+    if (signal?.aborted) return
+    for (const [key, list] of queue) {
       let best = null
       for (let i = 0; i < samples; i++) {
         let ms = null
-        try { ms = await measureOnce(list[0]) } catch { ms = null }
+        try { ms = await measureOnce(list[0], signal) } catch { ms = null }
+        if (signal?.aborted) return
         if (typeof ms === 'number' && (best === null || ms < best)) best = ms
       }
       results.set(key, best)
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker))
+  // Передаём причину отмены после освобождения всех занятых слотов.
+  await Promise.all(Array.from({ length: Math.min(concurrency, groups.size) }, worker))
+  signal?.throwIfAborted()
 
   const out = {}
   for (const [key, list] of groups) for (const s of list) out[s.id] = results.get(key) ?? null

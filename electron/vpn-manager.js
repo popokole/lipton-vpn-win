@@ -1,12 +1,15 @@
 const { spawn } = require('child_process')
 const path = require('path')
 const fs = require('fs')
+const net = require('net')
 const os = require('os')
 const { generateConfig } = require('./xray-config')
 const firewall = require('./firewall-guard')
 const { setTimeout: delay } = require('timers/promises')
 const { waitOnline } = require('./tunnel-health')
 const tunManager = require('./tun-manager')
+
+const DOWNLOAD_INTERVAL = 300000
 
 let active = null
 let operations = Promise.resolve()
@@ -42,6 +45,22 @@ function findGeoDir() {
 
 const { setProxy, clearProxy, getProxyServer } = require('./system-proxy')
 
+async function selectProbePort(httpPort, socksPort, signal) {
+  for (let i = 0; i < 3; i++) {
+    signal.throwIfAborted()
+    const port = await new Promise(resolve => {
+      const listener = net.createServer(socket => socket.destroy())
+      listener.once('error', () => resolve(0))
+      listener.listen(0, '127.0.0.1', () => {
+        const { port } = listener.address()
+        listener.close(error => resolve(error ? 0 : port))
+      })
+    })
+    if (port && port !== Number(httpPort) && port !== Number(socksPort)) return port
+  }
+  throw new Error('Не удалось выбрать локальный порт для проверки VPN')
+}
+
 function enqueue(run) {
   const operation = operations.then(run)
   operations = operation.catch(() => {})
@@ -58,47 +77,152 @@ function stopChild(proc) {
     }
     const timer = setTimeout(finish, 2000)
     proc.once('exit', finish)
-    if (!proc.kill()) finish()
+    try {
+      if (!proc.kill()) finish()
+    } catch {
+      // A process can disappear between checking its exit code and kill().
+      finish()
+    }
   })
 }
 
 function clearOwnedProxy(httpPort) {
-  if ([`127.0.0.1:${httpPort}`, '127.0.0.1:1'].includes(getProxyServer())) clearProxy()
+  if ([`127.0.0.1:${httpPort}`, '127.0.0.1:1'].includes(getProxyServer())) return clearProxy()
 }
 
 let intent = null
 let protectedTun = false
+// A failed Windows command may have changed only part of the rule. Track
+// cleanup and the required lock independently from confirmed protection.
+let tunTouched = false
+let tunLockRequired = false
 let protectedProxy = false
 let prepared = false
+let guardOwner = null
+let guardChanges = Promise.resolve()
 
-function guard(session) {
-  if (!killSwitchEnabled || !session) return
-  if (session.mode === 'tun') {
-    protectedTun = firewall.enableSync([session.endpoint])
-  } else {
-    protectedProxy = setProxy('127.0.0.1', 1, { bypassRu: false })
+// Восстановление может ждать сети. Команды для правил должны выполняться
+// по порядку, но независимо от очереди подключения.
+function enqueueGuard(run) {
+  const operation = guardChanges.then(run)
+  guardChanges = operation.catch(() => {})
+  return operation
+}
+
+function guardFailure(job) {
+  killSwitchEngaged = false
+  if (!job || job.guardFailed) return
+  job.guardFailed = true
+  console.error('[VPN] Ошибка аварийной блокировки')
+  job.opts.onGuardFailure?.()
+}
+
+function guard({ mode, endpoint }, job) {
+  // При ожидании сети активной сессии уже нет, но Kill Switch могут включить снова.
+  job.guardTarget = { mode, endpoint }
+  if (!killSwitchEnabled) return
+  guardOwner = job
+  if (mode === 'tun') tunTouched = tunLockRequired = true
+  let ok = false
+  try {
+    ok = mode === 'tun' ? firewall.enableSync([endpoint]) : setProxy('127.0.0.1', 1, { bypassRu: false })
+  } catch { /* ошибку и отказ обрабатываем одинаково */ }
+  if (mode === 'tun') protectedTun = ok
+  else protectedProxy = ok
+  if (ok) job.guardFailed = false
+  else guardFailure(job)
+}
+
+async function changeFirewall(job, action) {
+  guardOwner = job
+  tunTouched = true
+  try {
+    if (await action()) return true
+  } catch { /* состояние правила не подтверждено */ }
+  prepared ||= protectedTun
+  protectedTun = false
+  guardFailure(job)
+  return false
+}
+
+async function prepareGuard(job, endpoint) {
+  prepared = await changeFirewall(job, () => firewall.prepare([endpoint]))
+  // Пока создавалось выключенное правило, ядро могло упасть и включить блокировку.
+  if (prepared && protectedTun && killSwitchEnabled && job === intent) {
+    return changeFirewall(job, () => firewall.enable([endpoint]))
   }
-  if (!(protectedTun || protectedProxy)) console.error('[VPN] Не удалось включить аварийную блокировку')
+  return prepared
+}
+
+function setKillSwitch(enabled) {
+  killSwitchEnabled = !!enabled
+  if (!enabled) killSwitchEngaged = false
+  const job = intent || guardOwner
+  if (!job) return
+  return enqueueGuard(async () => {
+    if (killSwitchEnabled !== !!enabled) return
+    const retry = job.guardFailed
+    job.guardFailed = false
+    if (!enabled) return releaseGuard()
+    if (job !== intent) return
+    if (job.guardTarget && (retry || (!protectedTun && !protectedProxy))) {
+      guard(job.guardTarget, job)
+    } else if (active?.mode === 'tun' && (retry || !prepared) && !protectedTun && process.platform === 'win32') {
+      await prepareGuard(job, active.endpoint)
+    }
+  })
+}
+
+function notifyDisconnect(job, unexpected) {
+  killSwitchEngaged = !!(killSwitchEnabled && !job.guardFailed && (protectedTun || protectedProxy))
+  if (!tunTouched && !prepared && !protectedTun && !protectedProxy) guardOwner = null
+  if (killSwitchEngaged) job.opts.onKillSwitch?.()
+  else if (killSwitchEnabled && (unexpected || job.guardTarget)) guardFailure(job)
+  else if (unexpected && !job.guardFailed) job.opts.onUnexpectedDisconnect?.()
+}
+
+function releaseProxyGuard(job) {
+  try {
+    if (clearOwnedProxy() !== false && getProxyServer() !== '127.0.0.1:1') {
+      protectedProxy = false
+      return true
+    }
+  } catch { /* ошибка доступа к системному прокси */ }
+  guardFailure(job)
+  return false
 }
 
 async function stopSession() {
   const session = active
   active = null
-  if (session?.mode === 'tun') await tunManager.stop()
-  if (session?.proxySet && !protectedProxy) clearOwnedProxy(session.httpPort)
-  await stopChild(session?.proc)
+  if (!session) return
+  session.controller.abort()
+  try {
+    if (session.mode === 'tun') await tunManager.stop()
+    if (session.proxySet && !protectedProxy) clearOwnedProxy(session.httpPort)
+  } finally {
+    await stopChild(session.proc)
+  }
 }
 
 async function releaseGuard() {
-  if (prepared || protectedTun) await firewall.remove()
-  if (protectedProxy) clearOwnedProxy()
-  prepared = protectedTun = protectedProxy = killSwitchEngaged = false
+  killSwitchEngaged = false
+  if (tunTouched || prepared || protectedTun) {
+    if (!await changeFirewall(guardOwner, () => firewall.remove())) return false
+    tunTouched = tunLockRequired = prepared = protectedTun = false
+  }
+  if (protectedProxy && !releaseProxyGuard(guardOwner)) return false
+  guardOwner = null
+  return true
 }
 
 async function tearDown() {
-  await stopSession()
-  await releaseGuard()
-  status = 'disconnected'
+  try {
+    await stopSession()
+  } finally {
+    await enqueueGuard(releaseGuard)
+    status = 'disconnected'
+  }
 }
 
 function waitForXray(proc, signal) {
@@ -144,40 +268,48 @@ function unexpectedExit(session, reason) {
 
 async function checkTunnel(signal, suspect) {
   const session = active
-  if (status !== 'connected' || !session) return { ok: true, skipped: true }
+  if (status !== 'connected' || !session || session.job !== intent) return { ok: true, skipped: true }
+  signal = signal ? AbortSignal.any([signal, session.signal]) : session.signal
+  let checkingBody = false
   try {
     const { opts } = session.job
-    await opts.probeLegacy(session.mode, session.httpPort, signal, 'watch')
+    signal.throwIfAborted()
+    await opts.probeLegacy(session.mode, session.probePort, signal, 'watch')
+    signal.throwIfAborted()
     if (session.mode === 'tun') {
-      await opts.probeLegacy('proxy', session.httpPort, signal, 'watch-core')
+      await opts.probeLegacy('proxy', session.probePort, signal, 'watch-core')
+      signal.throwIfAborted()
     }
-    if (opts.probeBody && (suspect || Date.now() >= session.nextDownload)) {
-      session.nextDownload = Date.now() + 300000
-      try {
-        await opts.probeBody(session.httpPort, signal)
-      } catch {
-        // A single download service outage must not disconnect a working tunnel.
-        if (signal.aborted) return { ok: true, skipped: true }
-        console.warn('[VPN] Контрольная загрузка не завершена, перепроверяем HTTPS')
-        await opts.probeLegacy('proxy', session.httpPort, signal, 'watch-recheck')
-      }
+    if (opts.probeBody && (suspect || session.bodyFailed || Date.now() >= session.nextDownload)) {
+      // probeBody уже проверяет два источника. Ответ 204 не подтверждает передачу данных.
+      checkingBody = true
+      await opts.probeBody(session.probePort, signal)
+      signal.throwIfAborted()
+      session.bodyFailed = false
+      session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
     }
     return { ok: true }
   } catch {
-    return { ok: signal.aborted || session !== active }
+    if (signal.aborted || session !== active || status !== 'connected') return { ok: true, skipped: true }
+    if (!checkingBody) return { ok: false }
+    session.bodyFailed = true
+    return { ok: false, reason: 'body' }
   }
 }
 
 function recover(reason) {
-  if (!intent || status !== 'connected' || !active) return
+  if (!intent || status !== 'connected' || active?.job !== intent) return
   const job = intent
+  // Монитор может передать общую причину после трёх неудачных проверок.
+  if (reason === 'traffic' && active.bodyFailed) reason = 'body'
   const { opts, controller } = job
   const { signal } = controller
   const started = Date.now()
   status = 'reconnecting'
-  guard(active)
+  guard(active, job)
+  if (job !== intent) return
   console.warn('[VPN] Восстановление:', reason)
-  opts.onReconnecting?.()
+  if (!job.guardFailed) opts.onReconnecting?.()
   enqueue(async () => {
     if (job !== intent) return
     await stopSession()
@@ -192,7 +324,7 @@ function recover(reason) {
       const backup = i >= 2 && i % 2 === 0 && opts.backup?.(job.server)
       const server = backup || job.server
       try {
-        await startSession(job, server)
+        await startSession(job, server, reason === 'body')
       } catch (error) {
         if (signal.aborted) return
         console.warn('[VPN] Попытка восстановления не удалась', i + 1)
@@ -215,12 +347,12 @@ function recover(reason) {
 async function giveUp(job) {
   if (intent !== job) return
   await stopSession()
+  await guardChanges
   if (intent !== job) return
   intent = null
   status = 'disconnected'
-  killSwitchEngaged = !!(protectedTun || protectedProxy)
-  if (killSwitchEngaged) job.opts.onKillSwitch?.()
-  else job.opts.onUnexpectedDisconnect?.()
+  notifyDisconnect(job, true)
+  if (job.guardFailed) job.opts.onRecoveryFailed?.()
 }
 
 function newJob(server, opts) {
@@ -233,8 +365,8 @@ function connect(server, opts = {}) {
   const job = newJob(server, opts)
   return enqueue(async () => {
     if (intent !== job) return { success: false, error: 'Подключение отменено' }
-    if (active && !active.starting) guard(active)
-    job.protect = protectedTun || protectedProxy
+    if (active && !active.starting) guard(active, job)
+    job.protect = !!(job.guardTarget || protectedTun || tunLockRequired || protectedProxy)
     status = 'connecting'
     await stopSession()
     try {
@@ -253,15 +385,14 @@ function connect(server, opts = {}) {
       if (job === intent) {
         intent = null
         status = 'disconnected'
-        killSwitchEngaged = !!(protectedTun || protectedProxy)
-        if (killSwitchEngaged) opts.onKillSwitch?.()
+        notifyDisconnect(job, false)
       }
       return { success: false, error: error.message }
     }
   })
 }
 
-async function startSession(job, server) {
+async function startSession(job, server, requireBody = false) {
   const { opts } = job
   const controller = new AbortController()
   const signal = AbortSignal.any([controller.signal, job.controller.signal])
@@ -274,18 +405,30 @@ async function startSession(job, server) {
     const mode = opts.tunMode ? 'tun' : 'proxy'
     const dataDir = opts.dataDir || path.join(os.homedir(), 'AppData', 'Local', 'LiptonVPN')
     const configPath = path.join(dataDir, 'xray', 'config.json')
-    const endpoint = mode === 'tun' || protectedTun ? await tunManager.resolveEndpoint(server.address) : null
+    const endpoint = mode === 'tun' || protectedTun || tunLockRequired ? await tunManager.resolveEndpoint(server.address) : null
     signal.throwIfAborted()
-    if (protectedTun) {
-      if (!await firewall.enable([endpoint])) throw new Error('Не удалось обновить блокировку VPN')
-    } else if (mode === 'tun' && killSwitchEnabled && process.platform === 'win32') {
-      prepared = await firewall.prepare([endpoint])
-      if (!prepared) throw new Error('Не удалось подготовить блокировку VPN')
+    if (mode === 'tun' || protectedTun || tunLockRequired) {
+      await enqueueGuard(async () => {
+        signal.throwIfAborted()
+        if (protectedTun || tunLockRequired) {
+          if (!await changeFirewall(job, () => firewall.enable([endpoint]))) throw new Error('Не удалось обновить блокировку VPN')
+          protectedTun = true
+          job.guardFailed = false
+        } else if (mode === 'tun' && killSwitchEnabled && process.platform === 'win32') {
+          if (!await prepareGuard(job, endpoint)) throw new Error('Не удалось подготовить блокировку VPN')
+        }
+      })
     }
+    signal.throwIfAborted()
+    // В TUN обход выполняет sing-box. В прокси CONNECT передаёт домен, а при IPIfNonMatch
+    // последнее правило tcp,udp срабатывает до разрешения IP. В category-ru этих имён нет.
+    const probePort = mode === 'proxy' && opts.bypassDomains?.length
+      ? await selectProbePort(httpPort, socksPort, signal) : httpPort
     signal.throwIfAborted()
     const config = generateConfig(server, {
       socksPort,
       httpPort,
+      probePort,
       tunFrontend: mode === 'tun',
       bypassRu: opts.bypassRu !== false,
       bypassDomains: opts.bypassDomains || [],
@@ -308,7 +451,7 @@ async function startSession(job, server) {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
-    const session = { proc, mode, httpPort, controller, job, endpoint, starting: true, nextDownload: 0 }
+    const session = { proc, mode, httpPort, probePort, controller, signal, job, endpoint, starting: true, nextDownload: 0 }
     active = session
     for (const stream of [proc.stdout, proc.stderr]) {
       stream.resume() // Не сохраняем историю запросов и адреса сайтов
@@ -318,39 +461,55 @@ async function startSession(job, server) {
     proc.once('exit', () => unexpectedExit(session, 'xray-exit'))
 
     if (typeof opts.probeLegacy !== 'function') throw new Error('Проверка VPN недоступна')
-    await opts.probeLegacy('proxy', httpPort, signal)
+    await opts.probeLegacy('proxy', probePort, signal)
     signal.throwIfAborted()
+    if (requireBody || opts.verifyTransferOnConnect) {
+      if (typeof opts.probeBody !== 'function') throw new Error('Проверка передачи данных недоступна')
+      try {
+        await opts.probeBody(probePort, signal, requireBody ? 'recovery' : 'connect')
+      } catch {
+        signal.throwIfAborted()
+        throw new Error('Сервер не отвечает при загрузке данных')
+      }
+      signal.throwIfAborted()
+      session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
+    }
     if (mode === 'tun') {
       await tunManager.start(endpoint, socksPort, {
         dataDir, signal, bypassRu: opts.bypassRu, bypassDomains: opts.bypassDomains, directDomains: opts.directDomains,
         onExit: () => unexpectedExit(session, 'tun-exit'),
       })
       // strict_route is in place. The transition guard would block our TUN probe.
+      signal.throwIfAborted()
+      job.guardTarget = null
       if (protectedTun) {
-        await firewall.disable()
-        protectedTun = false
+        await enqueueGuard(async () => {
+          if (!protectedTun) return
+          if (!await changeFirewall(job, () => firewall.disable())) throw new Error('Не удалось снять блокировку VPN')
+          protectedTun = tunLockRequired = false
+        })
       }
       signal.throwIfAborted()
       await opts.probeLegacy('tun', httpPort, signal)
     } else {
+      protectedProxy = false
       session.proxySet = setProxy('127.0.0.1', httpPort, { bypassRu: opts.bypassRu !== false })
       if (!session.proxySet) throw new Error('Не удалось установить системный прокси Windows')
     }
     signal.throwIfAborted()
     if (proc.exitCode !== null || proc.signalCode !== null) throw new Error('Xray остановился во время подключения')
-    if (protectedProxy) {
-      if (mode === 'tun') clearOwnedProxy()
-      protectedProxy = false
-    }
-    if (protectedTun) await releaseGuard()
+    if (protectedProxy && !releaseProxyGuard(job)) throw new Error('Не удалось снять блокировку прокси')
+    if (protectedTun && !await enqueueGuard(releaseGuard)) throw new Error('Не удалось снять блокировку VPN')
     signal.throwIfAborted()
     job.protect = true
+    job.guardTarget = null
+    job.guardFailed = false
     session.starting = false
     killSwitchEngaged = false
     status = 'connected'
     console.log(`[VPN] Подключено (${mode})`)
   } catch (error) {
-    if (active && job.protect && !protectedTun && !protectedProxy) guard(active)
+    if (intent && active && job.protect && !protectedTun && !protectedProxy) guard(active, intent)
     await stopSession()
     throw error
   }
@@ -364,19 +523,18 @@ function disconnect() {
 
 function emergencyCleanupSync() {
   if (active?.mode === 'tun') tunManager.emergencyCleanupSync()
-  if (prepared || protectedTun) firewall.disableSync()
+  if (tunTouched || prepared || protectedTun) firewall.disableSync()
   if (active?.proxySet || protectedProxy) clearOwnedProxy(active?.httpPort)
   active?.proc.kill()
 }
 
 module.exports = {
   currentServer: () => active?.job.server,
+  currentHttpPort: () => status === 'connected' && active?.job === intent ? active.httpPort : undefined,
+  currentProbePort: () => status === 'connected' && active?.job === intent ? active.probePort : undefined,
   connect, disconnect, checkTunnel, recover, findXray, findGeoDir, waitForXray, stopChild, getStatus: () => status, getMode: () => active?.mode,
   isKillSwitchEngaged: () => killSwitchEngaged,
-  clearProxy: () => enqueue(releaseGuard),
-  setKillSwitch(enabled) {
-    killSwitchEnabled = enabled
-    if (!enabled && (prepared || protectedTun || protectedProxy)) return releaseGuard()
-  },
+  clearProxy: () => enqueue(() => enqueueGuard(releaseGuard)),
+  setKillSwitch,
   emergencyCleanupSync,
 }

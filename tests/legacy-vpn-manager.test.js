@@ -198,16 +198,92 @@ test('Xray TUN has one DNS path and routes bypass traffic before it reaches Xray
 })
 
 test('subscription URL migration preserves the token and only rewrites known legacy hosts', () => {
-  const { normalizeUrl, validateUrl } = require('../electron/subscription-manager')
-  const old = 'https://api.videoload.tech/ABC%2F123?format=raw%2Bjson#profile'
-  const moved = 'https://api.onlinemeetgb.online/ABC%2F123?format=raw%2Bjson#profile'
-  assert.equal(normalizeUrl(old), moved)
-  assert.equal(normalizeUrl('http://sub.popokole.online/ABC%2F123?format=raw%2Bjson#profile'), moved)
-  assert.doesNotThrow(() => validateUrl(moved))
-  for (const other of ['https://api.videoload.tech.evil.invalid/ABC', 'https://api.videoload.tech:9443/ABC']) {
-    assert.equal(normalizeUrl(other), other)
+  const { SUBSCRIPTION_DOMAIN, normalizeUrl, validateUrl } = require('../electron/subscription-manager')
+  assert.equal(SUBSCRIPTION_DOMAIN, 'api.diskparington.online')
+  const suffix = '/ABC%2F123?format=raw%2Bjson#profile'
+  const moved = 'https://api.diskparington.online' + suffix
+  for (const host of ['api.onlinemeetgb.online', 'api.videoload.tech', 'sub.popokole.online']) {
+    for (const origin of [`https://${host}`, `https://${host}:443`, `http://${host}`, `http://${host}:80`]) {
+      assert.equal(normalizeUrl(origin + suffix), moved)
+    }
+    assert.doesNotThrow(() => validateUrl(`https://${host}${suffix}`))
   }
-  assert.throws(() => validateUrl('https://api.onlinemeetgb.online.evil.invalid/ABC'))
+  assert.equal(normalizeUrl('https://API.DISKPARINGTON.ONLINE:443' + suffix), moved)
+  assert.equal(normalizeUrl(moved), moved)
+  assert.doesNotThrow(() => validateUrl(moved))
+  for (const other of ['https://api.videoload.tech.evil.invalid/ABC', 'https://api.diskparington.online.evil.invalid/ABC']) {
+    assert.equal(normalizeUrl(other), other)
+    assert.throws(() => validateUrl(other))
+  }
+})
+
+function mockSubscriptionSettings(t, subscriptions = []) {
+  const load = Module._load
+  const get = t.mock.fn(key => key === 'subscriptions' ? subscriptions : 'mock-hwid')
+  t.mock.method(Module, '_load', function (id, ...args) {
+    if (id === './settings-manager') return { get }
+    return load.call(this, id, ...args)
+  })
+  t.mock.method(os, 'hostname', () => 'mock-device')
+  return get
+}
+
+test('subscription URL validation rejects unsafe links before sending device headers', async t => {
+  const { normalizeUrl, validateUrl, fetchAndParse, add } = require('../electron/subscription-manager')
+  const http = t.mock.method(require('node:http'), 'request', () => assert.fail('Unexpected HTTP request'))
+  const https = t.mock.method(require('node:https'), 'request', () => assert.fail('Unexpected HTTPS request'))
+  const get = mockSubscriptionSettings(t)
+  for (const url of [
+    'http://api.diskparington.online/ABC', 'ftp://api.onlinemeetgb.online/ABC',
+    'https://user@api.diskparington.online/ABC', 'https://:pass@api.onlinemeetgb.online/ABC',
+    'https://@api.videoload.tech/ABC', 'http://user:pass@sub.popokole.online/ABC',
+    'https://api.diskparington.online:80/ABC', 'http://api.onlinemeetgb.online:443/ABC',
+    'https://api.videoload.tech:9443/ABC', 'https://custom.invalid:8443/ABC',
+    'http://custom.invalid/ABC', 'https://user@custom.invalid/ABC', 'invalid',
+  ]) {
+    assert.equal(normalizeUrl(url), url)
+    assert.throws(() => validateUrl(url), url)
+    await assert.rejects(add(url), url)
+    await assert.rejects(fetchAndParse(url), url)
+  }
+  assert.equal(get.mock.callCount(), 0)
+  assert.equal(http.mock.callCount() + https.mock.callCount(), 0)
+})
+
+test('subscription URL refresh migrates old links and keeps custom HTTPS subscriptions usable', async t => {
+  const { add, refresh, fetchAndParse, normalizeUrl, validateUrl } = require('../electron/subscription-manager')
+  const body = 'vless://test@example.invalid#First'
+  const servers = parseSubscriptionServers(body)
+  const sub = { id: 'existing', url: 'http://api.onlinemeetgb.online/sub/ABC%2F123?x=1&x=2#profile', servers }
+  mockSubscriptionSettings(t, [sub])
+  t.mock.method(require('node:http'), 'request', () => assert.fail('Unexpected HTTP request'))
+  const requests = []
+  t.mock.method(require('node:https'), 'request', ({ hostname, port, path }, callback) => {
+    requests.push({ hostname, port, path })
+    const req = new EventEmitter()
+    req.end = () => {
+      const res = Object.assign(new PassThrough(), { statusCode: 200, headers: {} })
+      callback(res)
+      res.end(body)
+    }
+    return req
+  })
+  const moved = 'https://api.diskparington.online/sub/ABC%2F123?x=1&x=2#profile'
+  assert.deepEqual(await add(moved), { success: false, error: 'Такая подписка уже добавлена' })
+  await fetchAndParse('http://sub.popokole.online:80/legacy')
+  const updated = (await refresh(sub, [sub])).subscriptions[0]
+  assert.equal(updated.url, moved)
+  assert.equal(updated.servers[0].id, servers[0].id)
+  const custom = { ...sub, url: 'https://custom.invalid/old/@token?format=raw%2Bjson#profile' }
+  assert.equal(normalizeUrl(custom.url), custom.url)
+  assert.throws(() => validateUrl(custom.url))
+  await assert.rejects(add(custom.url))
+  assert.equal((await refresh(custom, [custom])).subscriptions[0].url, custom.url)
+  assert.deepEqual(requests, [
+    { hostname: 'api.diskparington.online', port: 443, path: '/legacy' },
+    { hostname: 'api.diskparington.online', port: 443, path: '/sub/ABC%2F123?x=1&x=2' },
+    { hostname: 'custom.invalid', port: 443, path: '/old/@token?format=raw%2Bjson' },
+  ])
 })
 for (const cause of ['xray', 'tun']) {
   test(cause + ' exit protects before teardown, retests both paths and ignores stale exits', { timeout: 2500 },

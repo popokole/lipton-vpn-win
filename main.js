@@ -30,15 +30,21 @@ const isDev = process.env.ELECTRON_IS_DEV === '1'
 // запасной вариант по настройке coreLegacy; с 2.2.10 включён по умолчанию (sing-box не проходит Reality у Xray 26.10).
 
 let activeCore = null
+let connectionCommand = 0
 let pingQueue = Promise.resolve()
 let pingAbort = new AbortController()
-const health = createHealthMonitor({ getCore: () => activeCore, online: () => net.isOnline() })
+const health = createHealthMonitor({
+  getCore: () => activeCore,
+  online: () => net.isOnline(),
+  onQuality: tunnelIssue => sendToWindow('vpn:status-update', { qualityOnly: true, tunnelIssue }),
+})
 function resetProbes() {
   health.stop()
   pingAbort.abort()
   pingAbort = new AbortController()
   lastExposure = null
   clearTimeout(exposureTimer)
+  exposureTimer = null
 }
 
 function pickCore() {
@@ -47,15 +53,21 @@ function pickCore() {
 
 const vpnManager = {
   async connect(server, opts) {
+    if (shutdown.started) return { success: false, cancelled: true }
+    const command = ++connectionCommand
+    const cancelled = { success: false, cancelled: true }
     resetProbes()
     const next = pickCore()
     if (activeCore && activeCore !== next) await activeCore.disconnect()
+    if (command !== connectionCommand) return cancelled
     activeCore = next
     const result = await next.connect(server, opts)
+    if (command !== connectionCommand) return cancelled
     if (result.keptPrevious) health.schedule()
     return result
   },
   async disconnect() {
+    ++connectionCommand
     resetProbes()
     cancelAutoConnectRetry()
     await (activeCore || pickCore()).disconnect()
@@ -74,9 +86,9 @@ const vpnManager = {
     singboxCore.setKillSwitch(enabled)
     return legacyCore.setKillSwitch(enabled)
   },
-  clearProxy() {
-    singboxCore.clearProxy()
-    if (activeCore === legacyCore) legacyCore.clearProxy()
+  async clearProxy() {
+    await singboxCore.clearProxy()
+    if (activeCore === legacyCore) return legacyCore.clearProxy()
   },
   // Запрос приложения не прошёл при «подключено» — проверить, жив ли туннель.
   checkTunnel() {
@@ -105,6 +117,7 @@ const vpnStats = createStats({
   save: daily => settingsManager.set('trafficDaily', daily),
 })
 let vpnConnectedAt = null
+let guardWarning = false
 let statsStopStream = null
 let statsPingTimer = null
 let statsPingKick = null
@@ -135,6 +148,10 @@ function stopSessionStats() {
 
 function sendVpnStatus(data) {
   const status = data?.status
+  const previousWarning = guardWarning
+  if (status === 'kill-switch' || (status === 'connected' && !data.guardFailed)) guardWarning = false
+  if (data.guardFailed) guardWarning = true
+  if (previousWarning !== guardWarning) refreshTray(status)
   if (status !== 'connected') resetProbes()
   if (status === 'connected') {
     if (!vpnConnectedAt) {
@@ -142,16 +159,16 @@ function sendVpnStatus(data) {
       startSessionStats(vpnConnectedAt)
     }
     health.schedule()
-    scheduleExposure('connected')
+    if (!guardWarning) scheduleExposure('connected')
   } else if (status !== 'reconnecting') {
     // отключено, kill switch или новое подключение — сессия закончилась
     if (vpnConnectedAt) {
       vpnConnectedAt = null
       stopSessionStats()
     }
-    if (status === 'disconnected') scheduleExposure('disconnected')
+    if (status === 'disconnected' && !guardWarning) scheduleExposure('disconnected')
   }
-  sendToWindow('vpn:status-update', { ...data, connectedAt: vpnConnectedAt })
+  sendToWindow('vpn:status-update', { ...data, connectedAt: vpnConnectedAt, guardWarning, tunnelIssue: health.issue() })
 }
 
 // «Что видят сайты» для плиток главной: после подключения — облегчённая
@@ -164,45 +181,75 @@ let manualCheckRunning = null // ручная «Проверка соедине�
 
 function scheduleExposure(expected, delay) {
   clearTimeout(exposureTimer)
+  if (guardWarning || vpnManager.isKillSwitchEngaged()) {
+    exposureTimer = null
+    return
+  }
   exposureTimer = setTimeout(() => {
     exposureTimer = null
     refreshExposure(expected).catch(e => console.warn('[Check] Фоновая проверка:', e.message))
   }, delay ?? (expected === 'connected' ? 2500 : 1500))
 }
 
-async function directCheck() {
+async function directCheck(signal) {
   const ses = session.fromPartition('lipton-connection-check')
   await ses.setProxy({ mode: 'direct' })
   await ses.closeAllConnections()
   return connectionCheck.runDirectCheck({
     fetchText: async (url, timeoutMs) => {
-      const res = await ses.fetch(url, { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(timeoutMs) })
+      if (guardWarning || signal.aborted || vpnManager.getStatus() !== 'disconnected' || vpnManager.isKillSwitchEngaged()) throw new Error('Проверка отменена')
+      const res = await ses.fetch(url, { cache: 'no-store', credentials: 'omit', signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       return (await res.text()).slice(0, 4096)
     },
   })
 }
 
-function rememberExposure(result, status) {
-  lastExposure = { ...result, status, serverId: settingsManager.get('activeServerId'), at: Date.now() }
+function exposureSession(status) {
+  return {
+    status,
+    serverId: status === 'connected' ? settingsManager.get('activeServerId') : null,
+    connectedAt: status === 'connected' ? vpnConnectedAt : null,
+  }
+}
+
+function sameExposureSession(before) {
+  if (!before || guardWarning || vpnManager.isKillSwitchEngaged()) return false
+  const now = exposureSession(vpnManager.getStatus())
+  return before.status === now.status && before.serverId === now.serverId && before.connectedAt === now.connectedAt
+}
+
+function rememberExposure(result, session) {
+  if (!sameExposureSession(session)) return null
+  lastExposure = { ...result, ...session, at: Date.now() }
   sendToWindow('vpn:check-result', lastExposure)
   return lastExposure
 }
 
 async function refreshExposure(expected) {
-  if (exposureRunning) return exposureRunning
+  if (guardWarning || vpnManager.isKillSwitchEngaged()) return null
+  if (exposureRunning) {
+    // Новая сессия может начаться до закрытия старой проверки.
+    const epoch = pingAbort
+    const result = await exposureRunning.catch(() => null)
+    if (epoch !== pingAbort || guardWarning || vpnManager.isKillSwitchEngaged()) return null
+    if (sameExposureSession(result)) return result
+    if (exposureRunning) return exposureRunning
+  }
   const status = vpnManager.getStatus()
   if (expected && status !== expected) return null
   if (status !== 'connected' && (status !== 'disconnected' || vpnManager.isKillSwitchEngaged())) return null
   // IP без VPN не меняется часто — не дёргаем сеть на каждое «отключено» (повторы автоподключения)
   if (status === 'disconnected' && lastExposure?.status === 'disconnected' && Date.now() - lastExposure.at < 60_000) return lastExposure
   const epoch = pingAbort
+  const session = exposureSession(status)
   exposureRunning = (async () => {
     if (manualCheckRunning) await manualCheckRunning.catch(() => {})
-    const result = status === 'connected' ? await runConnectionCheck() : await directCheck()
+    if (epoch !== pingAbort || guardWarning || vpnManager.isKillSwitchEngaged() || vpnManager.getStatus() !== status) return null
+    const result = status === 'connected' ? await runConnectionCheck() : await directCheck(epoch.signal)
     // пока шла проверка, статус сменился — результат уже не про текущее состояние
-    if (epoch !== pingAbort || vpnManager.getStatus() !== status) return null
-    return rememberExposure(result, status)
+    if (epoch !== pingAbort || vpnManager.getStatus() !== status || guardWarning || vpnManager.isKillSwitchEngaged()) return null
+    return rememberExposure(result, session)
   })().finally(() => { exposureRunning = null })
   return exposureRunning
 }
@@ -294,7 +341,9 @@ function createWindow() {
     mainWindow.focus()
   })
 
+  mainWindow.on('session-end', emergencyCleanup)
   mainWindow.on('close', (e) => {
+    if (shutdown.released) return
     e.preventDefault()
     saveWindowBounds()
     mainWindow.hide()
@@ -378,7 +427,7 @@ async function disconnectUser() {
 
 function refreshTray(status) {
   if (!tray) return
-  const label = TRAY_LABEL[status] || TRAY_LABEL.disconnected
+  const label = guardWarning ? 'Защита не подтверждена' : TRAY_LABEL[status] || TRAY_LABEL.disconnected
   tray.setImage(getTrayIcon(status))
   tray.setToolTip(`Lipton VPN — ${label}`)
   const menu = Menu.buildFromTemplate([
@@ -395,17 +444,18 @@ function refreshTray(status) {
     { type: 'separator' },
     {
       label: 'Выход',
-      click: async () => {
-        await vpnManager.disconnect()
-        mainWindow.removeAllListeners('close')
-        app.quit()
-      },
+      click: () => { shutdown.request() },
     },
   ])
   tray.setContextMenu(menu)
 }
 
 // ─── Deep link ────────────────────────────────────────────────────────────────
+
+const subscriptionWrites = require('./electron/subscription-writes').createSubscriptionWrites(
+  subscriptionManager, settingsManager,
+  subscriptions => mainWindow?.webContents.send('sub:updated', subscriptions),
+)
 
 async function handleDeepLink(rawUrl) {
   let subUrl
@@ -417,33 +467,31 @@ async function handleDeepLink(rawUrl) {
     subUrl = rawUrl.replace(/^liptonapp:\/{0,2}/, '')
   }
   if (!subUrl.startsWith('http')) {
-    console.warn('[DeepLink] Неверный URL:', rawUrl)
+    console.warn('[DeepLink] Неверный формат ссылки')
     mainWindow?.show()
     mainWindow?.focus()
     mainWindow?.webContents.send('sub:add-result', { success: false, error: 'Неверная ссылка подписки' })
     return
   }
-  console.log('[DeepLink] Добавление подписки:', subUrl)
+  console.log('[DeepLink] Добавление подписки')
   try {
-    const result = await subscriptionManager.add(subUrl)
+    const result = await subscriptionWrites.add(subUrl)
     if (result.success) {
-      settingsManager.set('subscriptions', result.subscriptions)
-      mainWindow?.webContents.send('sub:updated', result.subscriptions)
       mainWindow?.webContents.send('sub:add-result', { success: true })
       mainWindow?.show()
       mainWindow?.focus()
       console.log('[DeepLink] Подписка добавлена успешно')
     } else {
-      console.warn('[DeepLink] Ошибка:', result.error)
+      console.warn('[DeepLink] Не удалось добавить подписку')
       mainWindow?.show()
       mainWindow?.focus()
       mainWindow?.webContents.send('sub:add-result', { success: false, error: result.error })
     }
   } catch (err) {
-    console.error('[DeepLink] Исключение:', err.message)
+    console.error('[DeepLink] Ошибка обработки ссылки')
     mainWindow?.show()
     mainWindow?.focus()
-    mainWindow?.webContents.send('sub:add-result', { success: false, error: err.message })
+    mainWindow?.webContents.send('sub:add-result', { success: false, error: 'Не удалось добавить подписку' })
   }
 }
 
@@ -452,7 +500,9 @@ async function handleDeepLink(rawUrl) {
 // Сервера парсятся из subscription_url (ссылку больше не вводят вручную).
 let subscriptionRetry
 let syncGeneration = 0
+let loggingOut = false
 async function syncSubscription(attempt = 0) {
+  if (loggingOut) return { success: false, error: 'superseded' }
   clearTimeout(subscriptionRetry)
   const generation = ++syncGeneration
   const result = await syncAccountOnce(generation)
@@ -685,7 +735,8 @@ function setupIPC() {
     settingsManager.set('killSwitch', enabled)
     await vpnManager.setKillSwitch(enabled)
     if (!enabled && vpnManager.getStatus() === 'disconnected') {
-      vpnManager.clearProxy()
+      const released = await vpnManager.clearProxy()
+      if (released !== false) guardWarning = false
       sendVpnStatus({ status: 'disconnected', serverId: null })
     }
     console.log(`[Settings] Kill Switch: ${enabled ? 'вкл' : 'выкл'}`)
@@ -843,6 +894,8 @@ function setupIPC() {
   // VPN
   ipcMain.handle('vpn:status', () => ({
     status: vpnManager.isKillSwitchEngaged() ? 'kill-switch' : vpnManager.getStatus(),
+    guardWarning,
+    tunnelIssue: health.issue(),
     serverId: settingsManager.get('activeServerId'),
     connectedAt: vpnConnectedAt,
   }))
@@ -853,11 +906,12 @@ function setupIPC() {
   // Последний результат «что видят сайты» (полная проверка через VPN или IP без VPN).
   // Нет результата или он про другое состояние — запускаем фоновую проверку.
   ipcMain.handle('vpn:last-check', () => {
+    if (guardWarning || vpnManager.isKillSwitchEngaged()) return null
     const status = vpnManager.getStatus()
-    const stale = !lastExposure || lastExposure.status !== status ||
+    const stale = !sameExposureSession(lastExposure) ||
       (status === 'disconnected' && Date.now() - lastExposure.at > 10 * 60_000)
     if (stale && !exposureTimer && !exposureRunning) scheduleExposure(status, 300)
-    return lastExposure && lastExposure.status === status ? lastExposure : null
+    return stale ? null : lastExposure
   })
 
   ipcMain.handle('vpn:connect', async (_, serverId) => {
@@ -872,6 +926,7 @@ function setupIPC() {
       if (!server) return { success: false, error: 'Сервер не найден' }
 
       const result = await vpnManager.connect(server, buildConnectOptions(settings))
+      if (result.cancelled) return result
 
       if (result.success) {
         settingsManager.set('activeServerId', serverId)
@@ -894,13 +949,18 @@ function setupIPC() {
   ipcMain.handle('vpn:check-connection', () => {
     if (!checkRunning) {
       const status = vpnManager.getStatus()
+      const epoch = pingAbort
+      const session = exposureSession(status)
+      const changed = () => epoch !== pingAbort || !sameExposureSession(session)
+      const cancelled = { items: [], verdict: { level: 'fail', title: 'Проверка отменена', hints: ['Проверьте состояние VPN и повторите попытку'] } }
       // фоновая проверка после подключения идёт той же сессией — дождёмся её,
       // иначе одна сбросит соединения другой
       checkRunning = Promise.resolve(exposureRunning).catch(() => {})
-        .then(() => runConnectionCheck())
+        .then(() => changed() ? cancelled : runConnectionCheck())
         .then(r => {
+          if (changed()) return cancelled
           // ручная проверка обновляет и плитки главной
-          if (status === 'connected' && vpnManager.getStatus() === 'connected' && r.items?.length) rememberExposure(r, status)
+          if (status === 'connected' && vpnManager.getStatus() === 'connected' && r.items?.length) rememberExposure(r, session)
           return r
         })
         .finally(() => { checkRunning = null; manualCheckRunning = null })
@@ -960,15 +1020,28 @@ function setupIPC() {
   })
 
   ipcMain.handle('auth:logout', async () => {
-    try { await vpnManager.disconnect() } catch {}
-    settingsManager.set('activeServerId', null)
-    settingsManager.set('subscriptions', [])
-    await apiClient.logout()
-    endGuestSession()
-    refreshTray('disconnected')
-    sendVpnStatus({ status: 'disconnected' })
-    mainWindow?.webContents.send('sub:updated', [])
-    return { success: true }
+    if (loggingOut) return { success: false, error: 'Выход уже выполняется' }
+    loggingOut = true
+    ++syncGeneration
+    clearTimeout(subscriptionRetry)
+    subscriptionWrites.invalidate()
+    try {
+      try { await vpnManager.disconnect() } catch {}
+      settingsManager.set('activeServerId', null)
+      settingsManager.set('subscriptions', [])
+      await apiClient.logout()
+      endGuestSession()
+      refreshTray('disconnected')
+      sendVpnStatus({ status: 'disconnected' })
+      return { success: true }
+    } finally {
+      ++syncGeneration
+      clearTimeout(subscriptionRetry)
+      subscriptionWrites.invalidate()
+      loggingOut = false
+      settingsManager.set('subscriptions', [])
+      mainWindow?.webContents.send('sub:updated', [])
+    }
   })
 
   ipcMain.handle('account:sync', () => syncSubscription())
@@ -1269,12 +1342,7 @@ function setupIPC() {
 
   ipcMain.handle('sub:add', async (_, url) => {
     try {
-      const result = await subscriptionManager.add(url)
-      if (result.success) {
-        settingsManager.set('subscriptions', result.subscriptions)
-        mainWindow?.webContents.send('sub:updated', result.subscriptions)
-      }
-      return result
+      return await subscriptionWrites.add(url)
     } catch (err) {
       return { success: false, error: err.message }
     }
@@ -1297,8 +1365,9 @@ function setupIPC() {
         }
       }
 
-      mainWindow?.webContents.send('sub:updated', subscriptions)
-      return { success: true, subscriptions }
+      const latest = settingsManager.get('subscriptions') || []
+      mainWindow?.webContents.send('sub:updated', latest)
+      return { success: true, subscriptions: latest }
     } catch (err) {
       return { success: false, error: err.message }
     }
@@ -1306,16 +1375,7 @@ function setupIPC() {
 
   ipcMain.handle('sub:refresh', async (_, id) => {
     try {
-      const settings = settingsManager.getAll()
-      const sub = (settings.subscriptions || []).find(s => s.id === id)
-      if (!sub) return { success: false, error: 'Подписка не найдена' }
-
-      const result = await subscriptionManager.refresh(sub, settings.subscriptions || [])
-      if (result.success) {
-        settingsManager.set('subscriptions', result.subscriptions)
-        mainWindow?.webContents.send('sub:updated', result.subscriptions)
-      }
-      return result
+      return await subscriptionWrites.refresh(id)
     } catch (err) {
       return { success: false, error: err.message }
     }
@@ -1327,27 +1387,31 @@ function setupIPC() {
       signal.throwIfAborted()
       const settings = settingsManager.getAll()
       const sub = (settings.subscriptions || []).find(s => s.id === id)
-      if (!sub || vpnManager.isKillSwitchEngaged() ||
+      if (!sub || loggingOut || guardWarning || vpnManager.isKillSwitchEngaged() ||
           !['connected', 'disconnected'].includes(vpnManager.getStatus())) return { success: false }
       const measure = activeCore === singboxCore && activeCore.getStatus() === 'connected'
-        ? list => singboxCore.serverDelays(list)
-        : list => measureProfiles(list, probeLegacy, signal, legacyCore.currentServer(), settings.httpPort || 10809, probeBody)
-      const { subscriptions } = await subscriptionManager.pingAll(sub, () => settingsManager.getAll().subscriptions, measure)
+        ? list => singboxCore.serverDelays(list, signal)
+        : list => measureProfiles(list, probeLegacy, signal, legacyCore.currentServer(), legacyCore.currentProbePort(), probeBody)
+      const pings = await measure(sub.servers)
       signal.throwIfAborted()
-      if (!subscriptions) return { success: false }
+      if (!pings || loggingOut || guardWarning || vpnManager.isKillSwitchEngaged()) return { success: false }
+      // Перечитать и сохранить за один проход, без await между ними.
+      const current = settingsManager.getAll().subscriptions || []
+      if (!current.some(s => s.id === sub.id && s.url === sub.url && s.addedAt === sub.addedAt)) return { success: false }
+      const subscriptions = subscriptionManager.applyPings(current, sub, pings)
+      if (subscriptions === current) return { success: true }
       settingsManager.set('subscriptions', subscriptions)
       mainWindow?.webContents.send('sub:updated', subscriptions)
       return { success: true }
     }
-    pingQueue = pingQueue.then(run).catch(() => ({ success: false }))
+    pingQueue = pingQueue.then(run).catch(() => signal.aborted
+      ? { success: false, cancelled: true }
+      : { success: false })
     return pingQueue
   })
 
   // Updater
-  ipcMain.handle('updater:install', () => {
-    const { autoUpdater } = require('electron-updater')
-    autoUpdater.quitAndInstall()
-  })
+  ipcMain.handle('updater:install', () => shutdown.request(true))
 
   ipcMain.handle('trial:can-claim', () => {
     const settings = settingsManager.getAll()
@@ -1406,7 +1470,10 @@ function setupIPC() {
 // Сервер по умолчанию, если человек сам не выбирал (как defaultServer в
 // src/lib/servers.mjs): «Авто-баланс», иначе первый.
 function defaultServerOf(servers) {
-  return servers.find(s => /авто|auto|баланс|balanc/i.test(String(s.remark || ''))) || servers[0] || null
+  const available = servers.filter(s => s.vpnTest !== 'unavailable' && s.vpnTest !== 'incomplete')
+  const auto = available.find(s => /авто|auto|баланс|balanc/i.test(String(s.remark || '')))
+  const pinged = available.filter(s => typeof s.ping === 'number').sort((a, b) => a.ping - b.ping)
+  return auto || pinged[0] || available[0] || servers[0] || null
 }
 
 // ─── «Обновить ссылку»: переподключение ──────────────────────────────────────
@@ -1428,7 +1495,8 @@ async function reconnectAfterRelink(prevRemark) {
   if (status !== 'connected' && status !== 'reconnecting') return
   const settings = settingsManager.getAll()
   const servers = (settings.subscriptions || []).flatMap(s => s.servers || [])
-  const server = servers.find(s => s.remark === prevRemark) || defaultServerOf(servers)
+  const server = servers.find(s => s.id === settings.activeServerId)
+    || servers.find(s => s.remark === prevRemark) || defaultServerOf(servers)
   if (!server) {
     await vpnManager.disconnect()
     settingsManager.set('activeServerId', null)
@@ -1438,6 +1506,7 @@ async function reconnectAfterRelink(prevRemark) {
   }
   sendVpnStatus({ status: 'connecting', serverId: server.id })
   const r = await vpnManager.connect(server, buildConnectOptions(settings))
+  if (r.cancelled) return
   if (r.success) {
     settingsManager.set('activeServerId', server.id)
     refreshTray('connected')
@@ -1487,19 +1556,17 @@ async function maybeAddTrial() {
 
 // Пробный доступ закончился: убираем его подписку и, если VPN шёл через неё,
 // отключаемся. Подписку аккаунта (managed) не трогаем — она живёт по account:sync.
-function checkTrialExpiry() {
+async function checkTrialExpiry() {
   const settings = settingsManager.getAll()
   const { kept, expired } = guestTrial.splitExpiredTrials(settings.subscriptions, Date.now())
   if (expired.length) {
     settingsManager.set('subscriptions', kept)
     const wasActive = expired.some(t => (t.servers || []).some(s => s.id === settings.activeServerId))
-    if (wasActive) {
-      vpnManager.disconnect()
-      settingsManager.set('activeServerId', null)
-      refreshTray('disconnected')
-      sendVpnStatus({ status: 'disconnected' })
-    }
     mainWindow?.webContents.send('sub:updated', kept)
+    if (wasActive) {
+      const result = await disconnectUser()
+      if (!result.success) console.error('[Trial] Не удалось остановить VPN')
+    }
     console.log('[Trial] Пробный доступ закончился')
   }
   scheduleTrialExpiry()
@@ -1644,8 +1711,14 @@ async function runConnectionCheck() {
   const status = vpnManager.getStatus()
   const mode = vpnManager.getMode()
   try {
-    const fetchText = status === 'connected' ? await makeCheckFetcher(mode, { httpPort: settingsManager.get('httpPort') || 10809 }) : null
-    const lookup = host => require('dns').promises.lookup(host, { family: 4 }).then(r => r.address)
+    const { signal } = pingAbort
+    const httpPort = activeCore?.currentHttpPort?.()
+    if (status === 'connected' && mode === 'proxy' && !httpPort) throw new Error('Прокси ещё не готов')
+    const fetchText = status === 'connected' ? await makeCheckFetcher(mode, { httpPort, signal }) : null
+    const lookup = host => {
+      signal.throwIfAborted()
+      return require('dns').promises.lookup(host, { family: 4 }).then(r => r.address)
+    }
     const result = await connectionCheck.runConnectionCheck({ status, mode, fetchText, lookup })
     // В лог — только статусы пунктов, без IP и стран (логи можно отправить в поддержку).
     console.log(`[Check] ${result.verdict.title} (${mode || '—'}): ` + result.items.map(i => `${i.id}=${i.status}`).join(', '))
@@ -1666,6 +1739,7 @@ function buildConnectOptions(settings) {
     dataDir: settingsManager.getDataDir(),
     probeLegacy,
     probeBody,
+    verifyTransferOnConnect: true,
     online: () => net.isOnline(),
     backup: current => {
       const latest = settingsManager.getAll()
@@ -1687,6 +1761,18 @@ function buildConnectOptions(settings) {
     onKillSwitch: () => {
       refreshTray('kill-switch')
       sendVpnStatus({ status: 'kill-switch', serverId: null })
+    },
+    onGuardFailure: () => {
+      const status = vpnManager.getStatus()
+      refreshTray(status)
+      sendVpnStatus({
+        status, guardFailed: true,
+        serverId: status === 'disconnected' ? null : settingsManager.get('activeServerId'),
+      })
+    },
+    onRecoveryFailed: () => {
+      refreshTray('disconnected')
+      sendVpnStatus({ status: 'disconnected', serverId: null, guardFailed: true })
     },
     onReconnecting: () => {
       refreshTray('reconnecting')
@@ -1726,10 +1812,10 @@ async function doAutoConnect(attempt = 0) {
   const serverId = server.id
 
   console.log(`[AutoConnect] Подключение к: ${server.remark || server.address}${attempt ? ` (повтор ${attempt}/${AUTO_CONNECT_RETRY_MS.length})` : ''}`)
-  sendVpnStatus({ status: 'connecting' })
+  sendVpnStatus({ status: 'connecting', serverId })
 
   const result = await vpnManager.connect(server, buildConnectOptions(settings))
-  if (myGen !== autoConnectGen) return // пользователь сам подключился/отключился
+  if (myGen !== autoConnectGen || result.cancelled) return // пользователь сам подключился/отключился
 
   if (result.success) {
     settingsManager.set('activeServerId', serverId)
@@ -1796,7 +1882,7 @@ app.setAsDefaultProtocolClient('lipton')
 app.setAsDefaultProtocolClient('liptonvpn')
 
 app.whenReady().then(async () => {
-  powerMonitor.on('suspend', () => health.stop())
+  powerMonitor.on('suspend', () => health.pause())
   const networkChanged = () => {
     if (vpnManager.getStatus() === 'connected') health.changed()
   }
@@ -1842,6 +1928,7 @@ app.whenReady().then(async () => {
 
   // Ошибка API не должна снимать блокировку или прерывать восстановление.
   apiClient.onSessionExpired(() => {
+    subscriptionWrites.invalidate()
     syncGeneration++
     clearTimeout(subscriptionRetry)
     if (vpnManager.getStatus() === 'disconnected' && !vpnManager.isKillSwitchEngaged()) {
@@ -1897,23 +1984,31 @@ app.on('second-instance', (event, argv) => {
 
 app.on('window-all-closed', () => { /* keep alive in tray */ })
 
-let quitting = false
-app.on('before-quit', (event) => {
-  if (quitting) return
-  // Дожидаемся отключения (ядро, прокси, блокировка), потом выходим обычным quit —
-  // чтобы сработали 'quit'-обработчики (в т.ч. установка обновления при выходе).
-  event.preventDefault()
-  quitting = true
-  try { vpnStats.flush() } catch {}
-  const done = () => app.quit()
-  const timer = setTimeout(done, 8000)
-  vpnManager.disconnect()
-    .catch(e => console.error('[Quit] Ошибка отключения:', e.message))
-    .finally(() => { clearTimeout(timer); done() })
-})
-
-// Аварийный выход процесса: не оставляем ядро, прокси и блокировку.
-process.on('exit', () => {
+function emergencyCleanup() {
   try { legacyCore.emergencyCleanupSync() } catch {}
   try { singboxCore.emergencyCleanupSync() } catch {}
+}
+
+const shutdown = require('./electron/shutdown').createShutdown({
+  async clean() {
+    try { saveWindowBounds() } catch {}
+    try { vpnStats.flush() } catch {}
+    await Promise.all([vpnManager.disconnect(), pingQueue.catch(() => {})])
+  },
+  emergency: emergencyCleanup,
+  finish(install) {
+    if (install) {
+      try { require('electron-updater').autoUpdater.quitAndInstall(); return }
+      catch { console.warn('[Quit] Не удалось запустить обновление') }
+    }
+    app.quit()
+  },
 })
+
+app.on('before-quit', (event) => {
+  if (shutdown.released) return
+  event.preventDefault()
+  shutdown.request()
+})
+
+process.on('exit', emergencyCleanup)

@@ -33,6 +33,8 @@ export default function Hero({
   cta = null,
   onConnect,
   onServers,
+  guardWarning = false,
+  tunnelIssue = null,
 }) {
   const on = status === 'connected' || status === 'reconnecting'
   const now = useNow(1000, on && !!connectedAt)
@@ -73,20 +75,23 @@ export default function Hero({
       <div className="hero-main">
         <div className="hero-status" role="status" aria-live="polite">
           <Dot pulse={pulse} />
-          <span>{connectionLabel(status)}</span>
+          <span>{guardWarning ? 'Защита не подтверждена'
+            : tunnelIssue === 'offline' ? 'Нет сети'
+              : tunnelIssue === 'transfer' ? 'Проверяем загрузку'
+                : tunnelIssue ? 'Проверяем связь' : connectionLabel(status)}</span>
         </div>
         <div className={`hero-timer display${on ? '' : ' hero-timer--idle'}`} aria-label={on ? `В сети ${fmtClock(elapsed)}` : undefined}>
           {fmtClock(elapsed)}
         </div>
         <div className="hero-sub-row">{sub}</div>
 
-        {!serversCount && !on && cta ? (
+        {!serversCount && !on && !pulse && cta ? (
           <ActionButton variant="connectOff" onClick={cta.onClick}>
             <Icon name={cta.icon || 'crown'} size={18} />
             <span>{cta.label}</span>
           </ActionButton>
         ) : (
-          <ConnectButton status={status} onConnect={onConnect} disabled={!serversCount && !on} />
+          <ConnectButton status={status} onConnect={onConnect} disabled={!serversCount && !on && !pulse} />
         )}
 
         {!serversCount && !on && cta?.secondary ? (

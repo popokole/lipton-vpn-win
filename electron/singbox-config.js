@@ -15,6 +15,7 @@
 // и без окна, когда трафик идёт мимо туннеля.
 
 const path = require('path')
+const { SUBSCRIPTION_DOMAIN } = require('./subscription-manager')
 
 const TUN_INTERFACE = 'LiptonTUN'
 const TUN_ADDRESS = ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
@@ -29,8 +30,8 @@ const FORCE_PROXY_DOMAINS = [
   'anthropic.com', 'claude.ai',
 ]
 
-// Оплата — всегда напрямую с российского IP (ЮKassa / YooMoney), независимо от «Обхода РФ».
-const FORCE_DIRECT_DOMAINS = ['yookassa.ru', 'yoomoney.ru']
+// Оплата и обновление подписки доступны напрямую даже без списка служебных хостов.
+const FORCE_DIRECT_DOMAINS = ['yookassa.ru', 'yoomoney.ru', SUBSCRIPTION_DOMAIN]
 
 // Локальные и обратные зоны: имена роутера, домашней сети, корпоративного
 // AD/интранета знает только DNS текущей сети — резолвим системным DNS (dns-local),
@@ -93,6 +94,7 @@ function normalizeDomains(list) {
 function tlsOptions(s) {
   if (s.security === 'reality') {
     if (!s.pbk) throw new UnsupportedServerError('Reality без публичного ключа (pbk)')
+    if (s.spx && s.spx !== '/') throw new UnsupportedServerError('Для REALITY с нестандартным spx нужен Xray')
     const tls = {
       enabled: true,
       server_name: s.sni || s.address,
@@ -126,6 +128,8 @@ function transportOptions(s) {
       return t
     }
     case 'grpc':
+      if (s.grpcAuthority) throw new UnsupportedServerError('Для gRPC с authority нужен Xray')
+      if (s.grpcMultiMode) throw new UnsupportedServerError('Для gRPC в режиме multi нужен Xray')
       return { type: 'grpc', service_name: s.serviceName || '' }
     case 'h2':
     case 'http': {

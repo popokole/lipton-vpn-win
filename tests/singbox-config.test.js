@@ -11,7 +11,8 @@ const net = require('net')
 const http = require('http')
 const { execFileSync, spawn } = require('child_process')
 
-const { parseUri, pingAll } = require('../electron/subscription-manager')
+const { parseUri, pingAll, normalizeUrl } = require('../electron/subscription-manager')
+const { generateConfig } = require('../electron/xray-config')
 const {
   generateSingboxConfig, configKey, UnsupportedServerError, FORCE_PROXY_DOMAINS, LOCAL_ZONES,
 } = require('../electron/singbox-config')
@@ -163,17 +164,27 @@ test('обход РФ выключен: нет rule_set, свои домены �
 })
 
 test('служебные хосты (API, подписка) — напрямую и через dns-direct, ИИ туда не увести', () => {
-  const { config } = gen({ directDomains: ['liptonone.online', 'https://sub.example.net/abc', 'chatgpt.com', 'yookassa.ru'] })
+  const host = new URL(normalizeUrl('https://api.onlinemeetgb.online/abc')).hostname
+  const { config } = gen({ directDomains: [host, 'liptonone.online', 'https://sub.example.net/abc', 'chatgpt.com', 'yookassa.ru'] })
   const direct = config.route.rules.find(r => r.outbound === 'direct' && r.domain_suffix?.includes('yookassa.ru'))
-  assert.deepEqual(direct.domain_suffix, ['yookassa.ru', 'yoomoney.ru', 'liptonone.online', 'sub.example.net'])
+  assert.deepEqual(direct.domain_suffix, ['yookassa.ru', 'yoomoney.ru', 'api.diskparington.online', 'liptonone.online', 'sub.example.net'])
   const ai = findRule(config, r => r.outbound === 'proxy' && r.domain_suffix?.includes('chatgpt.com'))
   assert.ok(ai >= 0 && ai < config.route.rules.indexOf(direct))
   const dnsRule = config.dns.rules.find(r => r.domain_suffix?.includes('liptonone.online'))
   assert.equal(dnsRule.server, 'dns-direct')
   assert.ok(!dnsRule.domain_suffix.includes('chatgpt.com'))
-  // без служебных хостов — только оплата
-  const plain = gen().config.route.rules.find(r => r.outbound === 'direct' && r.domain_suffix?.includes('yookassa.ru'))
-  assert.deepEqual(plain.domain_suffix, ['yookassa.ru', 'yoomoney.ru'])
+})
+
+test('домен подписки доступен напрямую без дополнительных доменов и обхода РФ', () => {
+  const host = 'api.diskparington.online'
+  for (const mode of ['tun', 'proxy']) {
+    const { config } = gen({ mode, bypassRu: false })
+    const direct = config.route.rules.find(r => r.outbound === 'direct' && r.domain_suffix?.includes(host))
+    assert.deepEqual(direct?.domain_suffix, ['yookassa.ru', 'yoomoney.ru', host])
+    assert.ok(config.dns.rules.some(r => r.server === 'dns-direct' && r.domain_suffix?.includes(host)))
+  }
+  const proxy = generateConfig(servers.reality, { bypassRu: false })
+  assert.ok(proxy.routing.rules.some(r => r.outboundTag === 'direct' && r.domain?.includes(`full:${host}`)))
 })
 
 test('DNS: локальные зоны, имена без точки и свои домены — системным DNS (dns-local)', () => {

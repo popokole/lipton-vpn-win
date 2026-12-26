@@ -6,7 +6,7 @@
 //                  реальную проверку через туннель (generate_204).
 //                  Если ядро уже работает с тем же конфигом — только переключает
 //                  selector через clash_api (без перезапуска и без окна утечки).
-//   супервизор   — при неожиданном выходе перезапускает с тем же конфигом
+//   супервизор   — при падении или потере связи перезапускает с тем же конфигом
 //                  (бэкофф, не больше MAX_RESTARTS за минуту). В TUN правило
 //                  Брандмауэра (firewall-guard) создаётся выключенным при
 //                  подключении; при падении ядра оно первым делом включается
@@ -25,12 +25,14 @@ const net = require('net')
 const http = require('http')
 const crypto = require('crypto')
 const dns = require('dns')
+const { setTimeout: delay } = require('timers/promises')
 
 const logger = require('./logger')
 const systemProxy = require('./system-proxy')
 const firewall = require('./firewall-guard')
 const { generateSingboxConfig, configKey, DNS_DIRECT_IP } = require('./singbox-config')
-const { measureServers } = require('./ping-utils')
+const { measureServers, endpointKey } = require('./ping-utils')
+const { waitOnline } = require('./tunnel-health')
 
 const MAX_RESTARTS = 5
 const RESTART_WINDOW_MS = 60_000
@@ -42,7 +44,7 @@ const PROBE_TIMEOUT_MS = 6000
 // в туннель и «отвечает» за 0–2 мс). Проверяем HTTPS.
 const PING_URL = 'https://cp.cloudflare.com/generate_204'
 const PING_TIMEOUT_MS = 5000
-const TUNNEL_CHECK_INTERVAL_MS = 30_000
+const DOWNLOAD_INTERVAL = 300_000
 
 const st = {
   proc: null,
@@ -51,8 +53,11 @@ const st = {
   desired: false,           // VPN «должен быть включён»
   killSwitch: false,        // настройка Kill Switch
   killSwitchEngaged: false, // ядро не поднялось, трафик заблокирован
+  lockIntent: null,          // сохраняем требуемый режим при частичном отказе системных команд
+  onGuardFailure: null,     // для снятия блокировки после завершения сессии
   mode: null,               // 'tun' | 'proxy'
   httpPort: 10809,
+  proxyPort: null,          // при смене режима порт старого прокси может отличаться
   workDir: null,
   configPath: null,
   key: null,
@@ -60,12 +65,10 @@ const st = {
   selectedTag: null,
   tags: {},                 // id сервера → тег outbound в работающем конфиге
   allowIps: [],
-  callbacks: {},
+  session: null,            // проверенный конфиг и параметры текущего подключения
   restartTimes: [],
-  restartTimer: null,
   lastError: '',
   gen: 0,                   // растёт при каждом disconnect() — отменяет начатое подключение
-  epoch: 0,                 // растёт при каждом connect()/disconnect() — отменяет перезапуски супервизора
 }
 
 // ─── Пути ────────────────────────────────────────────────────────────────────
@@ -111,19 +114,39 @@ function freePort() {
   })
 }
 
-function clashRequest(method, urlPath, body, timeout = 3000) {
+// В TUN HTTP-входа нет, а в режиме прокси правила обхода могут увести
+// контрольную загрузку мимо сервера. Для этих случаев нужен отдельный вход
+// только на loopback. Его правило не затрагивает ни TUN, ни трафик браузеров.
+async function addProbePort(config, opts, clash, previous) {
+  const httpPort = Number(opts.httpPort) || 10809
+  if (!opts.probeBody || (!opts.tunMode && opts.bypassRu === false && !opts.bypassDomains?.length)) return httpPort
+  const tag = 'health-in'
+  let port = previous?.inbounds.find(i => i.tag === tag)?.listen_port
+  for (let i = 0; i < 3; i++) {
+    if (!port || port === clash.port || port === httpPort) port = await freePort()
+    if (port !== clash.port && port !== httpPort) {
+      config.inbounds.push({ type: 'http', tag, listen: '127.0.0.1', listen_port: port })
+      config.route.rules.unshift({ inbound: [tag], outbound: 'proxy' })
+      return port
+    }
+  }
+  throw new Error('Не удалось выбрать локальный порт для проверки VPN')
+}
+
+function clashRequest(method, urlPath, body, timeout = 3000, signal) {
   const clash = st.clash
-  if (!clash) return Promise.resolve({ status: 0, body: '' })
+  if (!clash || signal?.aborted) return Promise.resolve({ status: 0, body: '' })
   return new Promise(resolve => {
     const data = body ? JSON.stringify(body) : null
     const req = http.request({
-      host: '127.0.0.1', port: clash.port, path: urlPath, method, timeout,
+      host: '127.0.0.1', port: clash.port, path: urlPath, method, timeout, signal,
       headers: {
         Authorization: `Bearer ${clash.secret}`,
         ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}),
       },
     }, res => {
       let buf = ''
+      res.on('error', () => resolve({ status: 0, body: '' }))
       res.on('data', c => { buf += c })
       res.on('end', () => resolve({ status: res.statusCode, body: buf }))
     })
@@ -177,7 +200,42 @@ function friendlyError(raw) {
 
 function ourProxyActive() {
   const cur = systemProxy.getProxyServer()
-  return cur === `127.0.0.1:${st.httpPort}` || cur === '127.0.0.1:1'
+  return cur === `127.0.0.1:${st.httpPort}` || cur === '127.0.0.1:1' ||
+    (st.proxyPort !== null && cur === `127.0.0.1:${st.proxyPort}`)
+}
+
+function proxyMatches(port) {
+  try { return systemProxy.getProxyServer() === `127.0.0.1:${port}` } catch { return false }
+}
+
+function setLocalProxy(port, bypassRu) {
+  try {
+    if (systemProxy.setProxy('127.0.0.1', port, { bypassRu }) !== true) return false
+    if (!proxyMatches(port)) return false
+    st.proxyPort = port
+    return true
+  } catch { return false }
+}
+
+function clearOwnedProxy() {
+  try {
+    if (ourProxyActive() && (systemProxy.clearProxy() === false || ourProxyActive())) return false
+    st.proxyPort = null
+    return true
+  } catch { return false }
+}
+
+// Старое состояние правила не заменяет подтверждение последней команды.
+async function changeFirewall(action, expectActive = false) {
+  try { return await action() === true && firewall.isActive() === expectActive } catch { return false }
+}
+
+function guardFailure(session) {
+  st.killSwitchEngaged = false
+  if (session.guardFailed) return
+  session.guardFailed = true
+  console.error('[Kill Switch] Не удалось подтвердить состояние блокировки')
+  session.opts.onGuardFailure?.()
 }
 
 function setStatus(s) {
@@ -219,39 +277,54 @@ function killProc(proc) {
   return new Promise(resolve => {
     if (!proc || proc.exitCode !== null) return resolve()
     let done = false
-    const finish = () => { if (!done) { done = true; resolve() } }
+    let timer
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve() } }
     proc.once('exit', finish)
-    try { proc.kill() } catch { finish() }
-    setTimeout(() => {
+    timer = setTimeout(() => {
       if (done) return
       try { execFileSync('taskkill', ['/F', '/PID', String(proc.pid)], { stdio: 'ignore', windowsHide: true, timeout: 5000 }) } catch {}
       setTimeout(finish, 500)
     }, 3000)
+    try { proc.kill() } catch { finish() }
   })
 }
 
+let stoppingProc
 async function stopProc() {
   const proc = st.proc
+  if (!proc && stoppingProc) return stoppingProc
   st.proc = null // выход этого процесса — намеренный, супервизор его игнорирует
-  if (proc) await killProc(proc)
-  removePid()
+  const stop = Promise.all([stoppingProc, proc ? killProc(proc) : null])
+  stoppingProc = stop
+  try { await stop } finally {
+    if (stoppingProc === stop) {
+      stoppingProc = null
+      if (!st.proc) removePid()
+    }
+  }
 }
 
-// Проверка задержки через outbound ядра (clash_api). tag: 'proxy' — выбранный
-// сервер, 'direct' — напрямую (есть ли интернет вообще), 'srv-N' — конкретный сервер.
-async function probe(tag = 'proxy', urls = PROBE_URLS, timeout = PROBE_TIMEOUT_MS) {
+// Проверяем только выбранный сервер ('proxy') или конкретный outbound ('srv-N').
+async function probe(tag = 'proxy', urls = PROBE_URLS, timeout = PROBE_TIMEOUT_MS, signal) {
   for (const url of urls) {
+    if (signal?.aborted) break
     const q = `/proxies/${encodeURIComponent(tag)}/delay?timeout=${timeout}&url=${encodeURIComponent(url)}`
-    const r = await clashRequest('GET', q, null, timeout + 2000)
+    const r = await clashRequest('GET', q, null, timeout + 2000, signal)
     if (r.status === 200) {
-      try { return { ok: true, delay: JSON.parse(r.body).delay } } catch { return { ok: true } }
+      try {
+        const { delay } = JSON.parse(r.body)
+        if (Number.isFinite(delay) && delay >= 0) return { ok: true, delay }
+      } catch { /* неполный ответ clash_api */ }
     }
   }
   return { ok: false }
 }
 
 // Запуск процесса по текущему configPath + ожидание реальной готовности.
-async function startProc() {
+async function startProc(requireBody = false) {
+  const session = st.session
+  const attempt = new AbortController()
+  const signal = AbortSignal.any([session.controller.signal, attempt.signal])
   const exe = findSingbox()
   st.lastError = ''
   const proc = spawn(exe, ['run', '-c', st.configPath, '-D', st.workDir], {
@@ -263,8 +336,8 @@ async function startProc() {
   st.startingProc = proc
   let exited = false
   let spawnError = ''
-  proc.on('error', e => { spawnError = e.message; exited = true })
-  proc.on('exit', code => { exited = true; onExit(proc, code) })
+  proc.on('error', e => { spawnError = e.message; exited = true; attempt.abort() })
+  proc.on('exit', code => { exited = true; onExit(proc, code); attempt.abort() })
   pipeLogs(proc)
   if (proc.pid) writePid(proc.pid)
 
@@ -278,8 +351,8 @@ async function startProc() {
   const t0 = Date.now()
   let up = false
   while (Date.now() - t0 < READY_TIMEOUT_MS) {
-    if (exited || st.proc !== proc) return fail(friendlyError(spawnError || st.lastError || 'Ядро VPN завершилось при запуске'))
-    const r = await clashRequest('GET', '/version', null, 1000)
+    if (signal.aborted || exited || st.proc !== proc) return fail(friendlyError(spawnError || st.lastError || 'Ядро VPN завершилось при запуске'))
+    const r = await clashRequest('GET', '/version', null, 1000, signal)
     if (r.status === 200) { up = true; break }
     await sleep(250)
   }
@@ -288,10 +361,21 @@ async function startProc() {
   if (exited || st.proc !== proc) return fail(friendlyError(st.lastError || 'Ядро VPN завершилось при запуске'))
 
   // 2. реальная проверка через туннель
-  const p = await probe()
+  const p = await probe('proxy', PROBE_URLS, PROBE_TIMEOUT_MS, signal)
   if (exited || st.proc !== proc) return fail(friendlyError(st.lastError || 'Ядро VPN завершилось при запуске'))
   if (!p.ok) {
     return fail('Сервер не отвечает. Проверьте интернет, выберите другой сервер или проверьте, что время на ПК выставлено верно')
+  }
+  if (requireBody || session.opts.verifyTransferOnConnect) {
+    if (typeof session.opts.probeBody !== 'function') return fail('Проверка передачи данных недоступна')
+    try {
+      await session.opts.probeBody(session.probePort, signal, requireBody ? 'recovery' : 'connect')
+      session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
+    } catch {
+      if (!signal.aborted) session.bodyFailed = true
+      return fail('Сервер не отвечает при загрузке данных')
+    }
+    if (signal.aborted || exited || st.proc !== proc) return fail('Ядро VPN завершилось при запуске')
   }
   st.startingProc = null
   console.log(`[VPN] Туннель проверен${p.delay ? `, задержка ${p.delay} мс` : ''}`)
@@ -308,80 +392,165 @@ function onExit(proc, code) {
   // В TUN вместе с процессом исчезли strict_route и маршруты Wintun — трафик уже
   // идёт напрямую. Первым делом (до статусов и колбэков) включаем заранее
   // созданное правило Брандмауэра одной синхронной командой.
-  if (protecting && st.mode === 'tun' && !firewall.isActive()) firewall.enableSync(st.allowIps)
+  let failed = false
+  if (protecting && st.mode === 'tun' && !firewall.isActive()) {
+    try { failed = firewall.enableSync(st.allowIps) !== true || !firewall.isActive() } catch { failed = true }
+  }
   removePid()
   if (!st.desired) { setStatus('disconnected'); return }
   if (!protecting) return
   console.warn(`[VPN] Ядро неожиданно завершилось (код ${code})${st.lastError ? ': ' + st.lastError : ''}`)
-  scheduleRestart()
+  recover('exit')
+  if (failed && st.session) guardFailure(st.session)
 }
 
-async function scheduleRestart() {
-  if (!st.desired) return
-  const now = Date.now()
-  st.restartTimes = st.restartTimes.filter(t => now - t < RESTART_WINDOW_MS)
-  if (st.restartTimes.length >= MAX_RESTARTS) return giveUp()
-
-  const delay = BACKOFF_MS[Math.min(st.restartTimes.length, BACKOFF_MS.length - 1)]
-  st.restartTimes.push(now)
-  const wasReconnecting = st.status === 'reconnecting'
+function recover(reason) {
+  const session = st.session
+  if (!session || !st.desired || st.status !== 'connected') return
+  session.guardFailed = false
+  if (reason === 'body') session.bodyFailed = true
+  session.controller.abort()
+  session.controller = new AbortController()
   setStatus('reconnecting')
-  if (!wasReconnecting) st.callbacks.onReconnecting?.()
-
-  // В TUN без ядра трафик пошёл бы напрямую — блокировка уже включена в onExit;
-  // здесь — через очередь, чтобы её не перебила выполнявшаяся в этот момент
-  // операция с правилом. В режиме прокси системный прокси остаётся на 127.0.0.1 —
-  // без ядра соединения просто не проходят, напрямую ничего не уходит.
-  if (st.mode === 'tun') await firewall.enable(st.allowIps)
-
-  console.log(`[VPN] Перезапуск ядра через ${delay} мс (попытка ${st.restartTimes.length}/${MAX_RESTARTS})`)
-  const ep = st.epoch
-  clearTimeout(st.restartTimer)
-  st.restartTimer = setTimeout(async () => {
-    st.restartTimer = null
-    if (!st.desired || st.epoch !== ep) return
-    const r = await startProc()
-    if (st.epoch !== ep) return // подключением уже управляет новый connect()/disconnect()
-    if (!st.desired) { await stopProc(); return }
-    if (r.ok) {
-      setStatus('connected')
-      await firewall.disable()
-      console.log('[VPN] Ядро перезапущено, соединение восстановлено')
-      st.callbacks.onReconnected?.()
-    } else {
-      console.warn('[VPN] Перезапуск не удался:', r.error)
-      scheduleRestart()
-    }
-  }, delay)
+  session.opts.onReconnecting?.()
+  const { signal } = session.controller
+  restart(session, signal).catch(async () => {
+    if (signal.aborted || st.status !== 'reconnecting') return
+    await stopProc()
+    if (!signal.aborted) await giveUp(session)
+  })
 }
 
-async function giveUp() {
+function retryServer(session, attempt) {
+  const { server, opts, servers } = session
+  if (attempt < 2 || attempt % 2 !== 0) return server
+  const backup = opts.backup?.(server)
+  // В загруженном конфиге нет неподдерживаемых и недавно добавленных профилей.
+  if (!backup || !Object.hasOwn(st.tags, backup.id)) return server
+  const candidate = servers.find(s => s.id === backup.id)
+  return candidate && endpointKey(candidate) === endpointKey(backup) ? candidate : server
+}
+
+async function restart(session, signal) {
+  const { opts, config } = session
+  // В TUN сначала закрываем окно без ядра. Системный прокси остаётся на loopback.
+  signal.throwIfAborted()
+  if (st.mode === 'tun') {
+    const locked = await changeFirewall(() => firewall.enable(st.allowIps), true)
+    signal.throwIfAborted()
+    if (!locked) {
+      // Не снимаем маршруты работающего TUN без временной защиты.
+      if (st.proc) setStatus('connected')
+      guardFailure(session)
+      if (st.proc) return
+    }
+  }
+  signal.throwIfAborted()
+  await stopProc()
+  const selector = config.outbounds.find(o => o.type === 'selector' && o.tag === 'proxy')
+  const attempts = opts.retryDelays?.length ?? MAX_RESTARTS
+  for (let i = 0; i < attempts; i++) {
+    const now = Date.now()
+    st.restartTimes = st.restartTimes.filter(t => now - t < RESTART_WINDOW_MS)
+    if (st.restartTimes.length >= MAX_RESTARTS) break
+    await delay(opts.retryDelays?.[i] ?? BACKOFF_MS[st.restartTimes.length], undefined, { signal })
+    await waitOnline(opts.online, signal)
+    signal.throwIfAborted()
+    st.restartTimes.push(Date.now())
+
+    const server = retryServer(session, i)
+    const tag = st.tags[server.id] || st.selectedTag
+    if (selector.default !== tag) {
+      selector.default = tag
+      fs.writeFileSync(st.configPath, JSON.stringify(config, null, 2), 'utf-8')
+    }
+    const requireBody = session.bodyFailed || (server !== session.server && !!opts.probeBody)
+    const r = await startProc(requireBody)
+    signal.throwIfAborted()
+    if (!r.ok) {
+      console.warn('[VPN] Перезапуск не удался:', r.error)
+      continue
+    }
+    const ready = st.mode === 'tun' ? await changeFirewall(() => firewall.disable()) : proxyMatches(st.httpPort)
+    signal.throwIfAborted()
+    if (!st.proc) {
+      if (st.mode === 'tun' && !await changeFirewall(() => firewall.enable(st.allowIps), true)) {
+        signal.throwIfAborted()
+        guardFailure(session)
+      }
+      continue
+    }
+    if (!ready) {
+      guardFailure(session)
+      if (st.killSwitch && st.mode === 'tun') {
+        // Partial route removal must be repaired while TUN is still alive.
+        await changeFirewall(() => firewall.enable(st.allowIps), true)
+        signal.throwIfAborted()
+      }
+      await stopProc()
+      break
+    }
+    st.selectedTag = tag
+    session.server = server
+    session.guardFailed = false
+    session.bodyFailed = false
+    session.nextDownload = requireBody || opts.verifyTransferOnConnect ? Date.now() + DOWNLOAD_INTERVAL : 0
+    setStatus('connected')
+    console.log('[VPN] Ядро перезапущено, соединение восстановлено')
+    opts.onReconnected?.(server.id)
+    return
+  }
+  if (!signal.aborted) await giveUp(session)
+}
+
+async function giveUp(session) {
   console.error('[VPN] Ядро не удаётся перезапустить — VPN отключён')
   st.desired = false
   setStatus('disconnected')
   if (st.killSwitch) {
-    await engageKillSwitch()
-    st.callbacks.onKillSwitch?.()
+    await engageKillSwitch(session)
   } else {
-    await releaseNetwork()
-    st.callbacks.onUnexpectedDisconnect?.()
+    await releaseNetwork(session)
+    if (st.session === session && !session.guardFailed) session.opts.onUnexpectedDisconnect?.()
   }
+  if (st.session !== session) return
+  if (session.guardFailed) {
+    if (session.opts.onRecoveryFailed) session.opts.onRecoveryFailed()
+    else if (!session.opts.onGuardFailure) session.opts.onUnexpectedDisconnect?.()
+  }
+  st.session = null
 }
 
-async function engageKillSwitch() {
-  st.killSwitchEngaged = true
-  if (st.mode === 'tun') {
-    await firewall.enable(st.allowIps)
-  } else {
-    systemProxy.setProxy('127.0.0.1', 1)
-  }
-  console.log('[Kill Switch] Активирован — трафик заблокирован')
-}
-
-async function releaseNetwork() {
+async function engageKillSwitch(session, mode = st.mode) {
+  st.lockIntent = mode
   st.killSwitchEngaged = false
-  await firewall.remove()
-  if (st.mode === 'proxy' || ourProxyActive()) systemProxy.clearProxy()
+  st.onGuardFailure = session.opts.onGuardFailure
+  const locked = mode === 'tun'
+    ? await changeFirewall(() => firewall.enable(st.allowIps), true)
+    : setLocalProxy(1, false)
+  if (st.session !== session) return
+  if (!st.killSwitch) return releaseNetwork(session)
+  if (!locked) return guardFailure(session)
+  session.guardFailed = false
+  st.killSwitchEngaged = true
+  console.log('[Kill Switch] Активирован — трафик заблокирован')
+  session.opts.onKillSwitch?.()
+}
+
+async function releaseNetwork(session) {
+  const gen = st.gen
+  st.killSwitchEngaged = false
+  // Снимаем обе защиты независимо. Позднее завершение netsh не должно
+  // сбросить прокси, уже установленный следующим подключением.
+  const cleared = clearOwnedProxy()
+  const removed = await changeFirewall(() => firewall.remove())
+  if (st.gen !== gen || (st.session && st.session !== session)) return
+  if (cleared && removed) {
+    st.lockIntent = null
+    st.onGuardFailure = null
+  }
+  else if (session) guardFailure(session)
+  else st.onGuardFailure?.()
 }
 
 // ─── Публичный API ───────────────────────────────────────────────────────────
@@ -389,14 +558,15 @@ async function releaseNetwork() {
 /**
  * @param {object} server   выбранный сервер
  * @param {object} opts     { servers, tunMode, httpPort, bypassRu, bypassDomains,
- *                            strictRoute, dataDir, onUnexpectedDisconnect,
- *                            onKillSwitch, onReconnecting, onReconnected }
+ *                            strictRoute, dataDir, probeBody, online, backup, onUnexpectedDisconnect,
+ *                            onKillSwitch, onGuardFailure, onRecoveryFailed, onReconnecting, onReconnected }
  */
 let connectChain = Promise.resolve()
 
 // Подключения выполняются по очереди; disconnect() — сразу (отменяет текущее).
 function connect(server, opts = {}) {
-  const run = connectChain.then(() => doConnect(server, opts))
+  const gen = st.gen
+  const run = connectChain.then(() => gen === st.gen ? doConnect(server, opts) : { success: false, error: 'Подключение отменено' })
   connectChain = run.catch(() => {})
   return run
 }
@@ -409,20 +579,13 @@ async function doConnect(server, opts = {}) {
   const servers = Array.isArray(opts.servers) && opts.servers.length ? opts.servers.slice() : [server]
   if (server && !servers.some(s => s.id === server.id)) servers.unshift(server)
 
-  st.callbacks = {
-    onUnexpectedDisconnect: opts.onUnexpectedDisconnect,
-    onKillSwitch: opts.onKillSwitch,
-    onReconnecting: opts.onReconnecting,
-    onReconnected: opts.onReconnected,
-  }
-
   // VPN сейчас защищает трафик (работает или перезапускается супервизором)
   const wasProtecting = st.desired && (st.status === 'connected' || st.status === 'reconnecting')
   const running = !!st.proc && wasProtecting
   const prevMode = st.mode
   const clash = running ? st.clash : { port: await freePort(), secret: crypto.randomBytes(16).toString('hex') }
 
-  let gen
+  let gen, probePort
   try {
     gen = generateSingboxConfig(servers, {
       mode,
@@ -430,30 +593,50 @@ async function doConnect(server, opts = {}) {
       httpPort: opts.httpPort || 10809,
       bypassRu: opts.bypassRu !== false,
       bypassDomains: opts.bypassDomains || [],
+      directDomains: opts.directDomains || [],
       strictRoute: opts.strictRoute !== false,
       rulesDir: rulesDirFor(exe),
       clashApi: clash,
     })
+    probePort = await addProbePort(gen.config, opts, clash, running ? st.session?.config : null)
   } catch (e) {
-    return { success: false, error: e.message }
+    return { success: false, error: e.message, keptPrevious: st.status === 'connected' }
   }
   if (gen.skipped.length) console.warn('[VPN] Пропущены неподдерживаемые серверы:', gen.skipped.map(s => `${s.remark} (${s.reason})`).join('; '))
 
+  if (st.gen !== gen0) return cancelled
   const key = mode + '|' + configKey(gen.config)
-  st.workDir = path.join(opts.dataDir || defaultDataDir(), 'sing-box')
-  st.configPath = path.join(st.workDir, 'config.json')
-  fs.mkdirSync(st.workDir, { recursive: true })
+  const workDir = path.join(opts.dataDir || defaultDataDir(), 'sing-box')
+  const configPath = path.join(workDir, 'config.json')
+  fs.mkdirSync(workDir, { recursive: true })
+  const session = {
+    server, servers, opts, config: gen.config, probePort,
+    controller: new AbortController(), nextDownload: 0, bodyFailed: false,
+  }
 
   console.log(`[VPN] Подключение к: ${server?.remark || server?.address} (${server?.protocol}), режим: ${mode === 'tun' ? 'весь трафик (TUN)' : 'только браузеры (прокси)'}`)
   console.log(`[VPN] Обход РФ: ${opts.bypassRu !== false ? 'вкл' : 'выкл'}, своих доменов: ${(opts.bypassDomains || []).length}`)
 
   // ── Смена сервера на лету: тот же конфиг, другой выбранный outbound ──
-  if (running && st.status === 'connected' && key === st.key) {
+  if (running && st.status === 'connected' && key === st.key && workDir === st.workDir) {
     const prevTag = st.selectedTag
-    const r = await clashRequest('PUT', '/proxies/proxy', { name: gen.selectedTag })
+    const { signal } = st.session.controller
+    const r = await clashRequest('PUT', '/proxies/proxy', { name: gen.selectedTag }, 3000, signal)
+    if (signal.aborted) return cancelled
     if (r.status === 204 || r.status === 200) {
-      const p = await probe()
-      if (p.ok) {
+      const p = await probe('proxy', PROBE_URLS, PROBE_TIMEOUT_MS, signal)
+      if (signal.aborted) return cancelled
+      let verified = p.ok
+      if (verified && opts.verifyTransferOnConnect) {
+        try {
+          await opts.probeBody(session.probePort, signal, 'switch')
+          session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
+        } catch { verified = false }
+        if (signal.aborted) return cancelled
+      }
+      if (verified) {
+        st.session.controller.abort()
+        st.session = session
         st.selectedTag = gen.selectedTag
         st.tags = gen.tags
         fs.writeFileSync(st.configPath, JSON.stringify(gen.config, null, 2), 'utf-8') // для перезапусков супервизора
@@ -461,7 +644,14 @@ async function doConnect(server, opts = {}) {
         return { success: true }
       }
       // Новый сервер не отвечает — возвращаемся на прежний, VPN остаётся включённым.
-      if (prevTag && prevTag !== gen.selectedTag) await clashRequest('PUT', '/proxies/proxy', { name: prevTag })
+      if (prevTag && prevTag !== gen.selectedTag) {
+        const rollback = await clashRequest('PUT', '/proxies/proxy', { name: prevTag }, 3000, signal)
+        if (signal.aborted) return cancelled
+        if (![200, 204].includes(rollback.status)) {
+          recover('traffic')
+          return { success: false, error: 'Не удалось вернуть прежний сервер. Восстанавливаем VPN' }
+        }
+      }
       console.warn('[VPN] Новый сервер не отвечает, оставлен прежний')
       return { success: false, error: 'Сервер не отвечает. Выберите другой сервер', keptPrevious: true }
     }
@@ -469,19 +659,45 @@ async function doConnect(server, opts = {}) {
   }
 
   // ── Проверка конфига до остановки текущего ядра ──
-  fs.writeFileSync(st.configPath, JSON.stringify(gen.config, null, 2), 'utf-8')
-  const chk = await runCheck(exe, st.configPath, st.workDir)
+  // Пока проверяем новый конфиг, супервизор может запустить прежний.
+  const checkPath = st.session ? path.join(workDir, `check-${process.pid}.json`) : configPath
+  const content = JSON.stringify(gen.config, null, 2)
+  let chk
+  try {
+    fs.writeFileSync(checkPath, content, 'utf-8')
+    chk = await runCheck(exe, checkPath, workDir)
+  } finally {
+    if (checkPath !== configPath) {
+      try { fs.unlinkSync(checkPath) } catch {}
+    }
+  }
+  if (st.gen !== gen0) return cancelled
   if (!chk.ok) {
     console.error('[VPN] Конфиг не прошёл проверку:', chk.error)
-    return { success: false, error: 'Ошибка конфигурации VPN: ' + friendlyError(chk.error) }
+    return { success: false, error: 'Ошибка конфигурации VPN: ' + friendlyError(chk.error), keptPrevious: st.status === 'connected' }
   }
 
   const allowIps = await resolveAllowIps(servers, opts.directDomains)
   if (st.gen !== gen0) return cancelled
+  // Пока Windows не подтвердила защиту, сохраняем работающую сессию и её конфиг.
+  // Повторное подключение при активном Kill Switch тоже требует защиты при отказе.
+  const protect = wasProtecting || st.killSwitchEngaged || !!st.lockIntent
+  const lock = (protect && (st.lockIntent === 'tun' || prevMode === 'tun' || mode === 'tun')) || firewall.isActive()
+  if (lock || mode === 'tun') {
+    const ok = await changeFirewall(() => lock ? firewall.enable(allowIps) : firewall.prepare(allowIps), lock)
+    if (st.gen !== gen0) return cancelled
+    if (!ok) {
+      guardFailure(session)
+      if (!lock) await changeFirewall(() => firewall.remove())
+      return { success: false, error: 'Не удалось подготовить блокировку VPN', keptPrevious: st.status === 'connected' }
+    }
+  }
   // Дальше подключением управляет этот вызов — отложенный перезапуск супервизора отменяем.
-  st.epoch++
-  clearTimeout(st.restartTimer)
-  st.restartTimer = null
+  if (checkPath !== configPath) fs.writeFileSync(configPath, content, 'utf-8')
+  st.session?.controller.abort()
+  st.session = session
+  setStatus('connecting')
+  st.killSwitchEngaged = false
   st.allowIps = allowIps
   st.desired = true
   st.restartTimes = []
@@ -497,64 +713,73 @@ async function doConnect(server, opts = {}) {
     return cancelled
   }
 
-  // ── Перезапуск работающего ядра: в TUN держим блокировку, пока нет нового ──
-  if (wasProtecting && (prevMode === 'tun' || mode === 'tun')) await firewall.enable(st.allowIps)
-  else if (firewall.isActive()) await firewall.enable(st.allowIps) // Kill Switch: обновить список серверов
-  else if (mode === 'tun') await firewall.prepare(st.allowIps)     // правило заранее, выключенным
-  if (st.gen !== gen0) return bail()
   if (st.proc) await stopProc()
   if (st.gen !== gen0) return bail()
 
+  st.workDir = workDir
+  st.configPath = configPath
   st.mode = mode
   st.httpPort = opts.httpPort || 10809
   st.clash = clash
   st.key = key
   st.selectedTag = gen.selectedTag
   st.tags = gen.tags
-  setStatus('connecting')
-
   const r = await startProc()
   if (!st.desired || st.gen !== gen0) return bail()
 
+  let guardError = false
   if (r.ok) {
-    if (mode === 'proxy') systemProxy.setProxy('127.0.0.1', st.httpPort, { bypassRu: opts.bypassRu !== false })
-    else if (ourProxyActive()) systemProxy.clearProxy()
-    st.killSwitchEngaged = false
+    const proxyOk = mode === 'proxy' ? setLocalProxy(st.httpPort, opts.bypassRu !== false) : clearOwnedProxy()
     // TUN: правило остаётся выключенным — на случай падения ядра.
-    if (mode === 'tun') await firewall.disable()
-    else await firewall.remove()
+    const released = proxyOk && await changeFirewall(() => mode === 'tun' ? firewall.disable() : firewall.remove())
     if (!st.desired || st.gen !== gen0) return bail()
-    setStatus('connected')
-    console.log(`[VPN] Подключено (${mode === 'tun' ? 'TUN' : 'proxy'})`)
-    return { success: true }
+    if (released && st.proc) {
+      st.lockIntent = null
+      st.onGuardFailure = null
+      setStatus('connected')
+      console.log(`[VPN] Подключено (${mode === 'tun' ? 'TUN' : 'proxy'})`)
+      return { success: true }
+    }
+    if (!released) {
+      guardError = true
+      if (protect && st.killSwitch && lock) {
+        await changeFirewall(() => firewall.enable(st.allowIps), true)
+        if (!st.desired || st.gen !== gen0) return bail()
+      }
+      await stopProc()
+      if (st.gen !== gen0) return bail()
+      r.error = !proxyOk && mode === 'proxy' ? 'Не удалось установить системный прокси Windows' : 'Не удалось снять блокировку VPN'
+    } else r.error = 'Ядро VPN завершилось при запуске'
   }
 
   console.error('[VPN] Ошибка подключения:', r.error)
   st.desired = false
   setStatus('disconnected')
-  if (wasProtecting && st.killSwitch) {
+  if (guardError) guardFailure(session)
+  if (protect && st.killSwitch) {
     // Защита была включена — не отпускаем трафик напрямую.
-    await engageKillSwitch()
-    st.callbacks.onKillSwitch?.()
+    await engageKillSwitch(session, lock ? 'tun' : mode)
+    if (st.session === session && session.guardFailed && !opts.onGuardFailure) opts.onUnexpectedDisconnect?.()
   } else {
-    await releaseNetwork()
+    await releaseNetwork(session)
   }
+  if (st.session === session) st.session = null
   return { success: false, error: r.error }
 }
 
 async function disconnect() {
   st.gen++
-  st.epoch++
   st.desired = false
-  clearTimeout(st.restartTimer)
-  st.restartTimer = null
+  const session = st.session
+  session?.controller.abort()
+  st.session = null
   const hadProc = !!st.proc
   if (hadProc) {
     setStatus('disconnecting')
     console.log('[VPN] Отключение...')
   }
   await stopProc()
-  await releaseNetwork()
+  await releaseNetwork(session)
   setStatus('disconnected')
   if (hadProc) console.log('[VPN] Отключено')
 }
@@ -567,70 +792,103 @@ function getMode() {
   return st.mode
 }
 
+// Диагностика использует тот же вход, что и браузеры. В TUN его нет.
+function currentHttpPort() {
+  if (st.status !== 'connected' || !st.proc || st.mode !== 'proxy') return undefined
+  return st.session?.config.inbounds.find(i => i.type === 'mixed')?.listen_port
+}
+
 function isKillSwitchEngaged() {
   return st.killSwitchEngaged
 }
 
 function setKillSwitch(enabled) {
   st.killSwitch = !!enabled
+  if (!enabled && (st.killSwitchEngaged || st.lockIntent)) return clearProxy()
 }
 
 // Снимает блокировку (Kill Switch) и наш системный прокси, если VPN не включён.
+let clearingProxy = null
 function clearProxy() {
   if (st.desired) return
-  st.killSwitchEngaged = false
-  firewall.remove()
-  if (ourProxyActive()) systemProxy.clearProxy()
+  if (clearingProxy) return clearingProxy
+  const session = st.session
+  st.session = null
+  clearingProxy = releaseNetwork(session).finally(() => { clearingProxy = null })
+  return clearingProxy
 }
 
 // ─── Проверка живого туннеля и пинг через ядро ───────────────────────────────
 
-let tunnelCheck = null
-let lastTunnelCheck = 0
-
-/**
- * Вызывается, когда запрос приложения (API, подписка) не прошёл при статусе
- * «подключено». Если через сервер ничего не проходит, а напрямую интернет есть —
- * туннель мёртв (ключ отозван, сервер недоступен): ядро перезапускается
- * супервизором, а если не поднимется — VPN отключается (или включается Kill Switch).
- * Без интернета ничего не делает.
- */
-function checkTunnel() {
-  if (tunnelCheck) return tunnelCheck
-  if (st.status !== 'connected' || !st.proc || Date.now() - lastTunnelCheck < TUNNEL_CHECK_INTERVAL_MS) {
-    return Promise.resolve({ ok: true, skipped: true })
-  }
-  lastTunnelCheck = Date.now()
-  const proc = st.proc
-  tunnelCheck = (async () => {
-    if ((await probe()).ok) return { ok: true }
-    await sleep(2000)
-    if ((await probe()).ok) return { ok: true }
-    if (!(await probe('direct')).ok) {
-      console.warn('[VPN] Нет интернета — туннель не проверить')
-      return { ok: false, reason: 'network' }
+// Повторы и решение о перезапуске — в общем мониторе tunnel-health.
+async function checkTunnel(signal, suspect) {
+  const session = st.session
+  const skipped = { ok: true, skipped: true }
+  if (!session || st.status !== 'connected' || !st.proc) return skipped
+  signal = signal ? AbortSignal.any([signal, session.controller.signal]) : session.controller.signal
+  const p = await probe('proxy', PROBE_URLS, PROBE_TIMEOUT_MS, signal)
+  if (signal.aborted) return skipped
+  if (!p.ok) return { ok: false, reason: 'tunnel' }
+  if (session.opts.probeBody && (suspect || session.bodyFailed || Date.now() >= session.nextDownload)) {
+    try {
+      // probeBody уже проверяет два источника. Успешный 204 не снимает ошибку загрузки.
+      await session.opts.probeBody(session.probePort, signal, 'watch')
+    } catch {
+      if (signal.aborted) return skipped
+      session.bodyFailed = true
+      return { ok: false, reason: 'body' }
     }
-    if (st.proc !== proc || st.status !== 'connected') return { ok: false, reason: 'changed' }
-    console.warn('[VPN] Через сервер ничего не проходит, хотя интернет есть — перезапуск ядра')
-    try { proc.kill() } catch {} // onExit → блокировка (TUN) → супервизор
-    return { ok: false, reason: 'tunnel' }
-  })().finally(() => { tunnelCheck = null })
-  return tunnelCheck
+    if (signal.aborted) return skipped
+    session.bodyFailed = false
+    session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
+  }
+  return { ok: true }
 }
 
 /**
- * Задержка до серверов через ядро (clash_api). null — ядро не подключено.
+ * Задержка до серверов через ядро (clash_api). null — нет подключения или замер отменён.
  * Одинаковые адреса меряются один раз, по несколько замеров (ping-utils).
  * @param {object[]} servers серверы подписки
- * @returns {Promise<Object<string, number|null>|null>}
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<Object<string, number|{ping: number, vpnTest: string}|null>|null>}
  */
-async function serverDelays(servers) {
-  if (st.status !== 'connected' || !st.proc || !st.clash) return null
-  return measureServers(servers, async s => {
-    const tag = st.tags[s.id]
-    const r = tag ? await probe(tag, [PING_URL], PING_TIMEOUT_MS) : { ok: false }
-    return r.ok && typeof r.delay === 'number' ? r.delay : null
-  })
+async function serverDelays(servers, signal) {
+  const session = st.session
+  if (!session || st.status !== 'connected' || !st.proc || !st.clash) return null
+  signal = signal ? AbortSignal.any([signal, session.controller.signal]) : session.controller.signal
+  if (signal.aborted) return null
+  const profiles = new Map(session.servers.map(s => [endpointKey(s), st.tags[s.id]]))
+  let pings
+  try {
+    pings = await measureServers(servers, async (s, signal) => {
+      const tag = profiles.get(endpointKey(s))
+      const r = tag ? await probe(tag, [PING_URL], PING_TIMEOUT_MS, signal) : { ok: false }
+      return r.ok && typeof r.delay === 'number' ? r.delay : null
+    }, { signal })
+  } catch (err) {
+    if (signal.aborted) return null
+    throw err
+  }
+  if (signal.aborted) return null
+  // Через локальный порт можно проверить только выбранный профиль.
+  // Ради пинга других серверов не переключаем пользовательский трафик.
+  const selected = endpointKey(session.server)
+  const active = []
+  for (const s of servers) {
+    if (pings[s.id] == null) continue
+    if (endpointKey(s) === selected && session.opts.probeBody) active.push(s)
+    else if (s.vpnTest === 'incomplete') pings[s.id] = { ping: pings[s.id], vpnTest: 'incomplete' }
+  }
+  if (active.length) {
+    try {
+      await session.opts.probeBody(session.probePort, signal, 'ping-singbox')
+    } catch {
+      if (signal.aborted) return null
+      session.bodyFailed = true // повторить при ближайшей проверке монитора
+      for (const s of active) pings[s.id] = { ping: pings[s.id], vpnTest: 'incomplete' }
+    }
+  }
+  return signal.aborted ? null : pings
 }
 
 /**
@@ -638,8 +896,11 @@ async function serverDelays(servers) {
  * @returns {Promise<number|null>} мс или null, если ядро не подключено или сервер не ответил
  */
 async function pingDelay() {
-  if (st.status !== 'connected' || !st.proc || !st.clash) return null
-  const r = await probe('proxy', [PING_URL], PING_TIMEOUT_MS)
+  const session = st.session
+  if (!session || st.status !== 'connected' || !st.proc || !st.clash) return null
+  const { signal } = session.controller
+  const r = await probe('proxy', [PING_URL], PING_TIMEOUT_MS, signal)
+  if (signal.aborted || session !== st.session || st.status !== 'connected') return null
   return r.ok && typeof r.delay === 'number' ? r.delay : null
 }
 
@@ -708,12 +969,18 @@ function emergencyCleanupSync() {
   const proc = st.proc
   st.proc = null
   st.desired = false
+  st.killSwitchEngaged = false
+  st.session?.controller.abort()
+  st.session = null
   if (proc && proc.exitCode === null) {
     try { execFileSync('taskkill', ['/F', '/PID', String(proc.pid)], { stdio: 'ignore', windowsHide: true, timeout: 5000 }) } catch {}
   }
   removePid()
-  if (st.mode === 'tun' || firewall.isActive()) firewall.disableSync()
-  if (st.mode === 'proxy' && ourProxyActive()) systemProxy.clearProxy()
+  try {
+    if (st.mode === 'tun' || st.lockIntent === 'tun' || firewall.isActive()) firewall.disableSync()
+  } finally {
+    if (st.mode === 'proxy' || st.proxyPort) clearOwnedProxy()
+  }
 }
 
 // Очистка следов прошлого запуска (падение приложения, обновление поверх v2.0.x):
@@ -734,7 +1001,7 @@ async function cleanupStale({ dataDir, killSwitch = false, httpPort = 10809 } = 
   } catch { /* нет pid-файла */ }
   try { fs.unlinkSync(pf) } catch {}
 
-  firewall.disableSync()
+  try { firewall.disableSync() } catch { console.warn('[VPN] Не удалось снять блокировку от прошлого запуска') }
 
   // Маршруты старого TUN-режима (tun2socks, шлюз 10.0.0.1) — если остались после v2.0.x.
   for (const net0 of ['0.0.0.0', '128.0.0.0']) {
@@ -746,10 +1013,7 @@ async function cleanupStale({ dataDir, killSwitch = false, httpPort = 10809 } = 
   // просто оставляет человека без интернета — а если он к тому же вышел из
   // аккаунта, то и без способа подключиться. Защита вернётся при подключении.
   void killSwitch
-  if (ourProxyActive()) {
-    systemProxy.clearProxy()
-    console.log('[VPN] Снят системный прокси, оставшийся от прошлого запуска')
-  }
+  if (!clearOwnedProxy()) console.warn('[VPN] Не удалось снять прокси от прошлого запуска')
 }
 
 module.exports = {
@@ -757,6 +1021,7 @@ module.exports = {
   disconnect,
   getStatus,
   getMode,
+  currentHttpPort,
   setKillSwitch,
   clearProxy,
   isKillSwitchEngaged,
@@ -764,6 +1029,7 @@ module.exports = {
   cleanupStale,
   findSingbox,
   checkTunnel,
+  recover,
   serverDelays,
   pingDelay,
   trafficStream,

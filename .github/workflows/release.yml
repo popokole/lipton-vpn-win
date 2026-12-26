@@ -51,6 +51,8 @@ jobs:
         run: |
           $requireSignature = '${{ steps.package.outputs.signed }}' -eq 'true'
           ./scripts/verify-windows-release.ps1 -OutputDirectory $env:LIPTON_RELEASE_DIR -RequireSignature:$requireSignature
+          node ./scripts/verify-asar.js "$env:LIPTON_RELEASE_DIR/win-unpacked/resources/app.asar"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish verified GitHub release
         env:

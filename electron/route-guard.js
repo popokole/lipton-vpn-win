@@ -29,14 +29,32 @@ function parseInterfaces(text) {
   return out
 }
 
-// «netsh interface ipv4 show route»: маршруты 0.0.0.0/0 → { idx, gw, metric }.
-function parseDefaultRoutes(text) {
+// «netsh interface ipv4/ipv6 show route»: публикация, тип, метрика, префикс,
+// индекс, затем адрес шлюза или имя интерфейса для прямого маршрута.
+function parseRoutes(text) {
   const out = []
   for (const line of String(text || '').split(/\r?\n/)) {
-    const m = line.match(/\s(\d+)\s+0\.0\.0\.0\/0\s+(\d+)\s+(\d+\.\d+\.\d+\.\d+)\s*$/)
-    if (m) out.push({ metric: Number(m[1]), idx: Number(m[2]), gw: m[3] })
+    const m = line.match(/^\s*\S+\s+\S+\s+(\d+)\s+(\S+\/\d+)\s+(\d+)\s+(.+?)\s*$/)
+    if (m) out.push({ metric: Number(m[1]), prefix: m[2], idx: Number(m[3]), via: m[4] })
   }
   return out
+}
+
+function parseDefaultRoutes(text) {
+  return parseRoutes(text)
+    .filter(r => r.prefix === '0.0.0.0/0' && net.isIPv4(r.via))
+    .map(r => ({ metric: r.metric, idx: r.idx, gw: r.via }))
+}
+
+function hasRoute(rows, args) {
+  const [, family, , , prefix, iface, hop] = args
+  return rows.some(r => {
+    if (r.prefix !== prefix || iface !== `interface=${r.idx}`) return false
+    if (hop.startsWith('nexthop=')) return hop === `nexthop=${r.via}`
+    if (net.isIP(r.via)) return r.via === (family === 'ipv4' ? '0.0.0.0' : '::')
+    // У кэшированного индекса за время перезапуска мог смениться адаптер.
+    return /^(?:loopback\b|on-link$)/i.test(r.via) || r.via === netInfo?.loopbackName
+  })
 }
 
 /**
@@ -46,6 +64,10 @@ function parseDefaultRoutes(text) {
  */
 function pickNet(ifacesText, routesText) {
   const ifaces = parseInterfaces(ifacesText)
+  return selectNet(ifaces, routesText)
+}
+
+function selectNet(ifaces, routesText) {
   const byIdx = new Map(ifaces.map(i => [i.idx, i]))
   const loopback = (ifaces.find(i => /loopback/i.test(i.name)) || { idx: 1 }).idx
   const candidates = parseDefaultRoutes(routesText)
@@ -91,101 +113,184 @@ function blockDeleteArgs(loopback = 1) {
 
 // ─── netsh ───────────────────────────────────────────────────────────────────
 
+function failed(err) {
+  // При тайм-ауте netsh мог уже изменить таблицу.
+  return { ok: false, out: '', uncertain: err.killed || err.code === 'ETIMEDOUT' }
+}
+
 function run(args) {
   return new Promise(resolve => {
     execFile('netsh', args, { windowsHide: true, timeout: 10000 }, (err, stdout) => {
-      resolve({ ok: !err, out: String(stdout || '') })
+      resolve(err ? failed(err) : { ok: true, out: String(stdout || '') })
     })
-  })
+  }).catch(failed)
 }
 
 function runSync(args) {
   try {
     return { ok: true, out: String(execFileSync('netsh', args, { windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }) || '') }
-  } catch {
-    return { ok: false, out: '' }
+  } catch (err) {
+    return failed(err)
   }
 }
 
 const SHOW_IFACES = ['interface', 'ipv4', 'show', 'interfaces']
-const SHOW_ROUTES = ['interface', 'ipv4', 'show', 'route']
+const SHOW_ROUTES = {
+  ipv4: ['interface', 'ipv4', 'show', 'route'],
+  ipv6: ['interface', 'ipv6', 'show', 'route'],
+}
 
 let netInfo = null // кэш из prepare(): при падении ядра — без лишних вызовов netsh
-let added = null   // del-команды включённой блокировки
+const added = new Map() // что нужно снять, в т.ч. после частичного сбоя
+let wanted = new Set()
 let active = false
 
-async function detect() {
-  const [i, r] = await Promise.all([run(SHOW_IFACES), run(SHOW_ROUTES)])
-  netInfo = pickNet(i.out, r.out)
-  return netInfo
+function cacheNet(i, r, keepGateway) {
+  const ifaces = parseInterfaces(i.out)
+  const fresh = selectNet(ifaces, r.out)
+  fresh.loopbackName = ifaces.find(iface => iface.idx === fresh.loopback)?.name
+  // Сеть могла смениться. Если шлюз временно пропал, используем прежний.
+  if (keepGateway && !fresh.gateway && netInfo?.gateway) fresh.gateway = netInfo.gateway
+  netInfo = fresh
 }
 
-function detectSync() {
-  netInfo = pickNet(runSync(SHOW_IFACES).out, runSync(SHOW_ROUTES).out)
-  return netInfo
+function key(args) { return args.slice(4).join(' ') }
+function isBlock(args) { return args[4].endsWith('/1') }
+
+function remember(args) {
+  const del = args.slice()
+  del[2] = 'delete'
+  added.set(key(del), del)
 }
 
-// Маршрут «в никуда» добавлен — блокировка работает (уже существующий тоже годится).
-function blockAdded(results, plan) {
-  return plan.add.some((a, i) => a.includes(BLOCK_V4[0]) && results[i])
-}
-
-/** Запомнить шлюз заранее (пока ядро живо, маршруты не трогаем). */
-async function prepare(allowIps = []) {
-  if (active) return enable(allowIps)
-  // Пока работает TUN, его маршрут по умолчанию отфильтрован по имени адаптера.
-  await detect()
-  return true
-}
-
-/** Включить блокировку (или обновить список серверов, если уже включена). */
-async function enable(allowIps = []) {
-  // Сеть могла смениться — шлюз берём заново; не нашли (нет сети) — прежний.
-  const prevGateway = netInfo?.gateway || null
-  const fresh = await detect()
-  if (!fresh.gateway && prevGateway) netInfo = { ...fresh, gateway: prevGateway }
-  const plan = buildPlan(allowIps, netInfo)
-  const results = []
-  for (const a of plan.add) results.push((await run(a)).ok)
-  // «Объект уже существует» — не ошибка: проверяем, что маршрут «в никуда» есть.
-  const ok = blockAdded(results, plan) || (await run(SHOW_ROUTES)).out.includes(BLOCK_V4[0])
-  if (ok) {
-    // Обновление списка при включённой блокировке: лишние исключения снимаем
-    // уже после добавления новых — без окна, когда маршрутов «в никуда» нет.
-    const keep = new Set(plan.del.map(a => a.join(' ')))
-    for (const a of added || []) if (!keep.has(a.join(' '))) await run(a)
-    added = plan.del
-    active = true
-  } else {
-    console.error('[KillSwitch] Не удалось включить блокировку маршрутами')
+// Удаление могло не сработать и потому, что маршрута уже нет. При сомнении
+// оставляем команду для следующей попытки, а не теряем её вместе со списком.
+function* removeRoutes(cmds) {
+  const pending = []
+  for (const a of cmds) {
+    if ((yield a).ok) added.delete(key(a))
+    else pending.push(a)
+  }
+  const tables = {}
+  let ok = true
+  for (const a of pending) {
+    const family = a[1]
+    if (!(family in tables)) {
+      const result = yield SHOW_ROUTES[family]
+      tables[family] = result.ok ? parseRoutes(result.out) : null
+    }
+    const rows = tables[family]
+    if (rows ? hasRoute(rows, a) : family === 'ipv4' || added.has(key(a))) {
+      remember(a)
+      ok = false
+    } else added.delete(key(a))
   }
   return ok
 }
+
+// Одна последовательность команд для обычного и аварийного вызовов.
+function* applyRoutes(plan) {
+  wanted = new Set(plan.del.map(key))
+  for (const a of plan.add) {
+    const result = yield a
+    // Чужое существующее исключение /32 не присваиваем.
+    if (result.ok || result.uncertain) remember(a)
+  }
+  // Проверяем результат даже после успешного add. При повторном включении
+  // netsh может вернуть ошибку «уже существует» для обеих половин.
+  const v4 = parseRoutes((yield SHOW_ROUTES.ipv4).out)
+  const v6 = parseRoutes((yield SHOW_ROUTES.ipv6).out)
+  const blocks = plan.del.filter(isBlock)
+  // IPv6 может быть отключён. Если есть выход через IPv6 или установлена
+  // хотя бы одна половина, подтверждаем обе на том же петлевом интерфейсе.
+  const needV6 = blocks.some(a => a[1] === 'ipv6' && added.has(key(a))) ||
+    v6.some(r => r.prefix === '::/0' || BLOCK_V6.includes(r.prefix))
+  let ok = true
+  for (const a of blocks) {
+    if (hasRoute(a[1] === 'ipv4' ? v4 : v6, a)) remember(a)
+    else if (a[1] === 'ipv4' || needV6) ok = false
+  }
+  // Старые исключения снимаем лишь после установки новой блокировки.
+  if (ok) ok = yield* removeRoutes([...added.values()].filter(a => !wanted.has(key(a))))
+  active = ok
+  if (!ok) console.error('[KillSwitch] Не удалось включить блокировку маршрутами')
+  return ok
+}
+
+function* clearRoutes() {
+  active = false
+  wanted.clear()
+  const cmds = added.size ? [...added.values()].reverse() : blockDeleteArgs(netInfo?.loopback)
+  // После смены сервера в конце Map могут оказаться новые исключения.
+  cmds.sort((a, b) => Number(isBlock(b)) - Number(isBlock(a)))
+  return yield* removeRoutes(cmds)
+}
+
+let generation = 0
+let queue = Promise.resolve()
+
+function executeSync(steps) {
+  let step = steps.next()
+  while (!step.done) step = steps.next(runSync(step.value))
+  return step.value
+}
+
+// В момент аварийного вызова одна старая команда уже могла уйти в netsh.
+// Исправляем только её эффект, остальной отменённый план не выполняем.
+function reconcile(a, result) {
+  if (a[2] === 'show' || (!result.ok && !result.uncertain)) return
+  if (a[2] === 'add') {
+    remember(a)
+    if (!wanted.has(key(a)) && !executeSync(removeRoutes([added.get(key(a))]))) active = false
+  } else if (wanted.has(key(a))) {
+    const add = a.slice()
+    add[2] = 'add'
+    runSync(add)
+    if (!hasRoute(parseRoutes(runSync(SHOW_ROUTES[a[1]]).out), a)) active = false
+    else remember(a)
+  }
+}
+
+function enqueue(op, allowIps) {
+  const version = generation
+  async function next() {
+    if (version !== generation) return false
+    if (op !== 'disable') {
+      const [i, r] = await Promise.all([run(SHOW_IFACES), run(SHOW_ROUTES.ipv4)])
+      if (version !== generation) return false
+      const prepareOnly = op === 'prepare' && !active
+      cacheNet(i, r, !prepareOnly)
+      if (prepareOnly) return true
+    }
+    const steps = op === 'disable' ? clearRoutes() : applyRoutes(buildPlan(allowIps, netInfo))
+    let step = steps.next()
+    while (!step.done) {
+      const result = await run(step.value)
+      if (version !== generation) {
+        reconcile(step.value, result)
+        return false
+      }
+      step = steps.next(result)
+    }
+    return step.value
+  }
+  queue = queue.then(next, next)
+  return queue
+}
+
+function prepare(allowIps = []) { return enqueue('prepare', allowIps) }
+function enable(allowIps = []) { return enqueue('enable', allowIps) }
+function disable() { return enqueue('disable') }
 
 function enableSync(allowIps = []) {
-  const plan = buildPlan(allowIps, netInfo || detectSync())
-  const results = plan.add.map(a => runSync(a).ok)
-  const ok = blockAdded(results, plan) || runSync(SHOW_ROUTES).out.includes(BLOCK_V4[0])
-  if (ok) {
-    added = plan.del
-    active = true
-  }
-  return ok
-}
-
-/** Снять блокировку. */
-async function disable() {
-  const cmds = added || blockDeleteArgs(netInfo?.loopback)
-  for (const a of cmds) await run(a)
-  added = null
-  active = false
-  return true
+  generation++
+  if (!netInfo) cacheNet(runSync(SHOW_IFACES), runSync(SHOW_ROUTES.ipv4))
+  return executeSync(applyRoutes(buildPlan(allowIps, netInfo)))
 }
 
 function disableSync() {
-  for (const a of added || blockDeleteArgs(netInfo?.loopback)) runSync(a)
-  added = null
-  active = false
+  generation++
+  return executeSync(clearRoutes())
 }
 
 function isActive() { return active }

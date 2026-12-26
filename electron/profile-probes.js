@@ -4,14 +4,22 @@ const { generateConfig } = require('./xray-config')
 const { measureServers, endpointKey } = require('./ping-utils')
 const xray = require('./vpn-manager')
 
-function localPort() {
+function localPort(signal) {
+  signal.throwIfAborted()
+  let timer, onAbort
   return new Promise((resolve, reject) => {
-    const socket = net.createServer()
+    const socket = net.createServer(client => client.destroy())
+    onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    timer = setTimeout(() => reject(new Error('Не удалось выбрать локальный порт для проверки VPN')), 2000)
     socket.once('error', reject)
     socket.listen(0, '127.0.0.1', () => {
       const port = socket.address().port
-      socket.close(() => resolve(port))
+      socket.close(error => error ? reject(error) : resolve(port))
     })
+  }).finally(() => {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
   })
 }
 
@@ -25,7 +33,7 @@ function probeConfig(server, port) {
 }
 
 async function probeProfile(server, probe, slot, signal) {
-  const port = await localPort()
+  const port = await localPort(signal)
   signal.throwIfAborted()
   const input = JSON.stringify(probeConfig(server, port))
   const child = spawn(xray.findXray(), ['run', '-config', 'stdin:'], {
@@ -47,12 +55,12 @@ async function probeProfile(server, probe, slot, signal) {
 async function measureProfiles(list, probe, signal, current, currentPort, download) {
   const slots = [0, 1]
   const incomplete = new Set()
-  const results = await measureServers(list, async server => {
-    signal.throwIfAborted()
+  const results = await measureServers(list, async (server, signal) => {
     const slot = slots.pop()
     const check = async (mode, port, signal, name) => {
       const ms = await probe(mode, port, signal, name)
       if (download) {
+        signal.throwIfAborted()
         try { await download(port, signal, name) }
         catch { incomplete.add(endpointKey(server)) }
       }
@@ -64,7 +72,7 @@ async function measureProfiles(list, probe, signal, current, currentPort, downlo
       }
       return await probeProfile(server, check, slot, signal)
     } finally { slots.push(slot) }
-  }, { samples: 1, concurrency: slots.length })
+  }, { samples: 1, concurrency: slots.length, signal })
   signal.throwIfAborted()
   for (const server of list) {
     if (incomplete.has(endpointKey(server))) {

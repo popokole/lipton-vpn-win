@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 // Данные для плиток из main-процесса.
 
@@ -23,36 +23,33 @@ export function useVpnStats(enabled = true, intervalMs = 1000) {
   return stats
 }
 
-// «Что видят сайты»: последний результат проверки для текущего состояния VPN
-// (через VPN — после подключения, без VPN — настоящий IP). Пока проверка идёт — null.
-export function useExposure(vpnStatus) {
+function matchesExposure(result, status, serverId, connectedAt) {
+  if (!result || result.status !== status || !Number.isFinite(result.at)) return false
+  if (status === 'disconnected') return true
+  return status === 'connected' && !!serverId && !!connectedAt &&
+    result.serverId === serverId && result.connectedAt === connectedAt && result.at >= connectedAt
+}
+
+// «Что видят сайты»: при смене сервера статус может остаться connected.
+export function useExposure(vpnStatus, activeServerId, connectedAt) {
   const [check, setCheck] = useState(null)
-  const statusRef = useRef(vpnStatus)
-  statusRef.current = vpnStatus
+  const serverId = vpnStatus === 'connected' ? activeServerId : null
+  const since = vpnStatus === 'connected' ? connectedAt : null
 
-  // Подписка на свежие результаты
   useEffect(() => {
-    const off = window.api?.onCheckResult?.(r => {
-      if (!r) return
-      const st = statusRef.current
-      const settled = st === 'connected' || st === 'reconnecting' ? 'connected' : 'disconnected'
-      if (r.status === settled) setCheck(r)
-    })
-    return () => off?.()
-  }, [])
-
-  // Смена состояния: старый результат больше не про текущее — спрашиваем кэш main
-  const settled = vpnStatus === 'connected' || vpnStatus === 'reconnecting' ? 'connected'
-    : vpnStatus === 'disconnected' ? 'disconnected' : null
-  useEffect(() => {
-    if (!settled) return undefined
+    setCheck(null)
+    if (vpnStatus !== 'disconnected' && (!serverId || !since)) return undefined
     let alive = true
-    setCheck(prev => (prev && prev.status === settled ? prev : null))
-    window.api?.vpnLastCheck?.()
-      .then(r => { if (alive && r && r.status === settled) setCheck(r) })
-      .catch(() => {})
-    return () => { alive = false }
-  }, [settled])
+    const accept = result => {
+      if (!alive || !matchesExposure(result, vpnStatus, serverId, since)) return
+      // Ответ из кэша может прийти позже свежего события.
+      setCheck(prev => prev && prev.at >= result.at ? prev : result)
+    }
+    const off = window.api?.onCheckResult?.(accept)
+    window.api?.vpnLastCheck?.().then(accept).catch(() => {})
+    return () => { alive = false; off?.() }
+  }, [vpnStatus, serverId, since])
 
-  return settled ? check : null
+  // Не показываем прежний IP даже на первом кадре до запуска эффекта.
+  return matchesExposure(check, vpnStatus, serverId, since) ? check : null
 }

@@ -1,5 +1,13 @@
 // Generates xray-core JSON config for a given server object
 
+const { SUBSCRIPTION_DOMAIN } = require('./subscription-manager')
+
+// Только адреса HTTPS-проверок из traffic-probe.js, без поддоменов.
+const PROBE_DOMAINS = [
+  'full:www.gstatic.com', 'full:cp.cloudflare.com',
+  'full:speed.cloudflare.com', 'full:ajax.googleapis.com',
+]
+
 function streamSettings(s) {
   const ss = { network: s.network || 'tcp' }
 
@@ -10,7 +18,7 @@ function streamSettings(s) {
       serverName: s.sni,
       publicKey: s.pbk,
       shortId: s.sid,
-      spiderX: s.path || '/',
+      spiderX: s.spx || '/',
     }
   } else if (s.security === 'tls') {
     ss.security = 'tls'
@@ -28,6 +36,8 @@ function streamSettings(s) {
     ss.wsSettings = { path: s.path || '/', headers: s.host ? { Host: s.host } : {} }
   } else if (s.network === 'grpc') {
     ss.grpcSettings = { serviceName: s.serviceName || '' }
+    if (s.grpcAuthority) ss.grpcSettings.authority = s.grpcAuthority
+    if (typeof s.grpcMultiMode === 'boolean') ss.grpcSettings.multiMode = s.grpcMultiMode
   } else if (s.network === 'h2') {
     ss.httpSettings = { path: s.path || '/', host: s.host ? [s.host] : [] }
   } else if (s.network === 'httpupgrade') {
@@ -50,6 +60,8 @@ function streamSettings(s) {
 }
 
 function vlessOutbound(s) {
+  const user = { id: s.uuid, encryption: 'none' }
+  if (s.network !== 'grpc') user.flow = s.flow || ''
   return {
     tag: 'proxy',
     protocol: 'vless',
@@ -57,7 +69,7 @@ function vlessOutbound(s) {
       vnext: [{
         address: s.address,
         port: s.port,
-        users: [{ id: s.uuid, encryption: 'none', flow: s.flow || '' }],
+        users: [user],
       }],
     },
     streamSettings: streamSettings(s),
@@ -98,6 +110,8 @@ function generateConfig(server, opts = {}) {
   const httpPort = opts.httpPort || 10809
   const bypassRu = opts.bypassRu !== false // default: true
   const bypassDomains = (opts.tunFrontend ? [] : opts.bypassDomains || []).map(d => `domain:${d.replace(/^domain:/, '')}`)
+  // В режиме TUN служебные домены уже обрабатывает sing-box.
+  if (!opts.tunFrontend) bypassDomains.push(`full:${SUBSCRIPTION_DOMAIN}`)
   let outbound
   if (server.protocol === 'vless') outbound = vlessOutbound(server)
   else if (server.protocol === 'vmess') outbound = vmessOutbound(server)
@@ -149,7 +163,7 @@ function generateConfig(server, opts = {}) {
     outboundTag: 'proxy',
   })
 
-  return {
+  const config = {
     log: { access: 'none', error: '', loglevel: 'warning' },
     inbounds: [
       {
@@ -182,6 +196,19 @@ function generateConfig(server, opts = {}) {
       servers: ['8.8.8.8', '8.8.4.4', '1.1.1.1'],
     } }),
   }
+
+  if (opts.probePort && opts.probePort !== httpPort) {
+    // Проверяем адрес CONNECT без подмены по SNI. Остальные запросы на этот вход блокируем.
+    config.inbounds.push({
+      tag: 'health-in', listen: '127.0.0.1', port: opts.probePort, protocol: 'http',
+      settings: { allowTransparent: false },
+    })
+    rules.unshift(
+      { type: 'field', inboundTag: ['health-in'], domain: [...PROBE_DOMAINS], port: 443, outboundTag: 'proxy' },
+      { type: 'field', inboundTag: ['health-in'], outboundTag: 'block' },
+    )
+  }
+  return config
 }
 
 module.exports = { generateConfig }

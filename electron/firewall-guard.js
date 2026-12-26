@@ -107,46 +107,86 @@ function buildBlockList(allowIps = []) {
 // netsh («set rule … enable=yes»), без delete/add. Все асинхронные операции идут
 // через одну очередь, чтобы delete и add из разных вызовов не перемешивались.
 
-function run(args) {
-  return new Promise(resolve => {
-    execFile('netsh', args, { windowsHide: true, timeout: 10000 }, (err, stdout) => {
-      resolve({ ok: !err, out: String(stdout || ''), err })
+function commandFailed(args, err) {
+  // К моменту тайм-аута или отмены netsh уже мог создать правило.
+  if (!rule && args[2] === 'add' && (err.killed || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')) {
+    rule = 'unknown'
+  }
+  return false
+}
+
+function run(args, signal) {
+  return new Promise((resolve, reject) => {
+    execFile('netsh', args, { windowsHide: true, timeout: 10000, signal }, err => {
+      if (err) reject(err)
+      else resolve(true)
     })
-  })
+  }).catch(err => commandFailed(args, err))
 }
 
 function runSync(args) {
   try {
     execFileSync('netsh', args, { windowsHide: true, stdio: 'ignore', timeout: 5000 })
     return true
-  } catch {
-    return false
+  } catch (err) {
+    return commandFailed(args, err)
   }
 }
 
 const RULE = `name=${RULE_NAME}`
+const DELETE = ['advfirewall', 'firewall', 'delete', 'rule', RULE]
 
-let active = false   // правило включено (трафик мимо VPN блокируется)
-let exists = false   // правило создано этим процессом
-let listKey = ''     // remoteip, с которым создано правило
+// При частичном отказе могут остаться и правило, и маршруты. 'unknown' требует
+// очистки, но подтверждать защиту по такому состоянию нельзя.
+let rule = null     // null | 'off' | 'on' | 'unknown'
+let fallback = null // те же состояния, null — работаем через Брандмауэр
+let pendingRelease = null
 
-// 'firewall' — правило Брандмауэра; 'routes' — правило не создаётся (служба
-// mpssvc отключена и т.п.), до конца сеанса работаем маршрутами (route-guard).
-let backend = 'firewall'
+function blocked() { return rule === 'on' || (fallback === 'on' && routes.isActive()) }
+// При падении ядра нельзя пропустить enableSync из-за уже запрошенного снятия.
+function isActive() { return !pendingRelease && blocked() }
 
 function useRoutes() {
-  if (backend === 'routes') return
-  backend = 'routes'
-  exists = false
-  listKey = ''
-  console.warn('[KillSwitch] Брандмауэр Windows недоступен — блокировка через маршруты')
+  if (fallback) return
+  fallback = 'off'
+  console.warn('[KillSwitch] Правило брандмауэра недоступно, пробуем маршруты')
+}
+
+// Аварийная команда имеет приоритет над всей старой очередью. Отмена процесса
+// не гарантирует отмену уже отправленной команды, особенно у route-guard.
+let controller = new AbortController()
+let restore = null
+function interrupt(action) {
+  controller.abort()
+  controller = new AbortController()
+  pendingRelease = null
+  restore = action
+  return action(false)
 }
 
 let queue = Promise.resolve()
-function enqueue(fn) {
-  const p = queue.then(fn, fn)
-  queue = p.catch(() => {})
+function enqueue(fn, { preparing = false } = {}) {
+  const { signal } = controller
+  async function next() {
+    if (signal.aborted) return false
+    try {
+      const ok = await fn(signal)
+      // Команды идут по порядку, но устаревшая подготовка уже не подтверждает готовность.
+      return !signal.aborted && ok && (!preparing || queue === tail)
+    } finally {
+      if (signal.aborted) restore(true)
+    }
+  }
+  const p = queue.then(next, next)
+  const tail = p.catch(() => {})
+  queue = tail
   return p
+}
+
+function setArgs(enabled, remote) {
+  const args = ['advfirewall', 'firewall', 'set', 'rule', RULE, 'new', `enable=${enabled ? 'yes' : 'no'}`]
+  if (remote) args.push(`remoteip=${remote}`)
+  return args
 }
 
 function addArgs(remote, enabled) {
@@ -154,121 +194,141 @@ function addArgs(remote, enabled) {
     `enable=${enabled ? 'yes' : 'no'}`, 'profile=any', `remoteip=${remote}`]
 }
 
-// Привести правило к нужному состоянию: создать, обновить список адресов и/или
-// включить/выключить. Возвращает true при успехе.
-async function apply(allowIps, enabled) {
-  const remote = buildBlockList(allowIps).join(',')
-  if (exists) {
-    const args = ['advfirewall', 'firewall', 'set', 'rule', RULE, 'new', `enable=${enabled ? 'yes' : 'no'}`]
-    if (remote !== listKey) args.push(`remoteip=${remote}`)
-    const r = await run(args)
-    if (r.ok) { listKey = remote; return true }
-    exists = false // правило удалили снаружи — создаём заново
+async function apply(allowIps, enabled, signal) {
+  if (!fallback) {
+    const remote = buildBlockList(allowIps).join(',')
+    let ok = false
+    if (rule) {
+      ok = await run(setArgs(enabled, remote), signal)
+      if (signal.aborted) return false
+      if (!ok) rule = 'unknown'
+    } else if (!enabled) {
+      await run(DELETE, signal)
+      if (signal.aborted) return false
+    }
+    // Ошибка set не означает, что правило пропало. Не удаляем действующую
+    // блокировку до появления замены.
+    if (!ok) {
+      ok = await run(addArgs(remote, enabled), signal)
+      if (ok && signal.aborted && !rule) rule = 'unknown'
+    }
+    if (signal.aborted) return false
+    if (ok) {
+      rule = enabled ? 'on' : 'off'
+      return true
+    }
+    useRoutes()
   }
-  await run(['advfirewall', 'firewall', 'delete', 'rule', RULE])
-  const r = await run(addArgs(remote, enabled))
-  exists = r.ok
-  listKey = r.ok ? remote : ''
-  if (!r.ok) {
-    const why = (r.out || '').trim() || (r.err?.message || '').split('\n')[0]
-    console.error(`[KillSwitch] Не удалось создать правило брандмауэра (адресов: ${remote.split(',').length}): ${why}`)
-  }
-  return r.ok
+  if (!enabled) return routes.prepare(allowIps)
+  fallback = 'unknown'
+  const ok = await routes.enable(allowIps)
+  if (signal.aborted || !ok || !routes.isActive()) return false
+  fallback = 'on'
+  return true
 }
 
 /** Создать правило заранее, выключенным (или обновить список, не меняя состояние). */
 function prepare(allowIps = []) {
-  return enqueue(async () => {
-    if (backend === 'firewall' && await apply(allowIps, active)) return true
-    useRoutes()
-    return routes.prepare(allowIps)
-  })
+  return enqueue(signal => apply(allowIps, blocked(), signal), { preparing: true })
 }
 
 /** Включить блокировку трафика мимо VPN. */
 function enable(allowIps = []) {
-  return enqueue(async () => {
-    let ok = backend === 'firewall' && await apply(allowIps, true)
-    if (!ok) {
-      useRoutes()
-      ok = await routes.enable(allowIps)
-    }
-    if (ok && !active) console.log(`[KillSwitch] Блокировка трафика мимо VPN включена (разрешено: ${allowIps.join(', ') || '—'})`)
-    active = ok || active
+  return enqueue(async signal => {
+    const wasActive = blocked()
+    const ok = await apply(allowIps, true, signal)
+    if (ok && !signal.aborted && !wasActive) console.log('[KillSwitch] Блокировка трафика включена')
     return ok
   })
 }
 
-/** Выключить блокировку, оставив правило (ядро снова защищает трафик). */
-function disable() {
-  return enqueue(async () => {
-    if (backend === 'routes') {
-      if (active) { await routes.disable(); console.log('[KillSwitch] Блокировка трафика снята') }
-      active = false
-      return true
-    }
-    if (!exists) { active = false; return true }
-    if (!active) return true // правило уже выключено (создано через prepare)
-    const r = await run(['advfirewall', 'firewall', 'set', 'rule', RULE, 'new', 'enable=no'])
-    if (!r.ok) {
-      await run(['advfirewall', 'firewall', 'delete', 'rule', RULE])
-      exists = false
-      listKey = ''
-    }
-    if (active) console.log('[KillSwitch] Блокировка трафика снята')
-    active = false
-    return true
+async function release(removeRule, signal) {
+  const wasActive = blocked()
+  let ok = true
+  if (!removeRule && rule && rule !== 'off') {
+    const disabled = await run(setArgs(false), signal)
+    if (signal.aborted) return false
+    if (disabled) rule = 'off'
+  }
+  if (removeRule || (rule && rule !== 'off')) {
+    const deleted = await run(DELETE, signal)
+    if (signal.aborted) return false
+    if (deleted) rule = null
+    // Если своего правила не было, netsh может вернуть «нет совпадений».
+    else if (rule) ok = false
+  }
+  if ((fallback && fallback !== 'off') || routes.isActive()) {
+    // Удаление одной половины уже снимает защиту, остаток нужно убрать при повторе.
+    fallback = 'unknown'
+    const cleared = await routes.disable()
+    if (signal.aborted) return false
+    if (cleared) fallback = 'off'
+    else ok = false
+  }
+  if (!ok) {
+    console.error('[KillSwitch] Не удалось снять блокировку полностью')
+    return false
+  }
+  if (removeRule) fallback = null
+  if (wasActive) console.log('[KillSwitch] Блокировка трафика снята')
+  return true
+}
+
+function enqueueRelease(removeRule) {
+  const task = enqueue(signal => release(removeRule, signal))
+  pendingRelease = task
+  return task.finally(() => {
+    if (pendingRelease === task) pendingRelease = null
   })
 }
 
+/** Выключить блокировку, оставив правило (ядро снова защищает трафик). */
+function disable() { return enqueueRelease(false) }
+
 /** Удалить правило совсем (VPN выключен). */
-function remove() {
-  return enqueue(async () => {
-    const r = await run(['advfirewall', 'firewall', 'delete', 'rule', RULE])
-    if (backend === 'routes' || routes.isActive()) await routes.disable()
-    if (active) console.log('[KillSwitch] Блокировка трафика снята')
-    else if (r.ok && exists) console.log('[KillSwitch] Правило брандмауэра удалено')
-    active = false
-    exists = false
-    listKey = ''
-    return true
-  })
-}
+function remove() { return enqueueRelease(true) }
 
 // Синхронно, одной командой — первым делом при падении ядра в TUN, пока
 // strict_route и маршруты Wintun уже исчезли, а новое ядро ещё не поднято.
-function enableSync(allowIps = []) {
-  let ok = backend === 'routes' ? routes.enableSync(allowIps) : exists && runSync(['advfirewall', 'firewall', 'set', 'rule', RULE, 'new', 'enable=yes'])
-  if (!ok && backend === 'firewall') {
+function lockSync(allowIps) {
+  if (!fallback) {
     const remote = buildBlockList(allowIps).join(',')
-    runSync(['advfirewall', 'firewall', 'delete', 'rule', RULE])
-    ok = runSync(addArgs(remote, true))
-    exists = ok
-    listKey = ok ? remote : ''
-    if (!ok) {
-      useRoutes()
-      ok = routes.enableSync(allowIps)
+    if ((rule && runSync(setArgs(true, remote))) || runSync(addArgs(remote, true))) {
+      rule = 'on'
+      return true
     }
+    if (rule) rule = 'unknown'
+    useRoutes()
   }
-  if (ok) {
-    active = true
-    console.log('[KillSwitch] Ядро упало — трафик мимо VPN заблокирован')
-  } else {
-    console.error('[KillSwitch] Не удалось включить блокировку при падении ядра')
-  }
-  return ok
+  fallback = 'unknown'
+  if (!routes.enableSync(allowIps) || !routes.isActive()) return false
+  fallback = 'on'
+  return true
+}
+
+function enableSync(allowIps = []) {
+  const ips = [...allowIps]
+  return interrupt(retry => {
+    const ok = lockSync(ips)
+    if (!ok) console.error('[KillSwitch] Не удалось включить блокировку при падении ядра')
+    else if (!retry) console.log('[KillSwitch] Ядро упало — трафик мимо VPN заблокирован')
+    return ok
+  })
 }
 
 // Синхронно — для аварийного выхода процесса и очистки при старте: удаляет правило.
 function disableSync() {
-  runSync(['advfirewall', 'firewall', 'delete', 'rule', RULE])
-  routes.disableSync() // в т.ч. маршруты, оставшиеся после падения приложения
-  active = false
-  exists = false
-  listKey = ''
+  const hadRoutes = fallback && fallback !== 'off'
+  interrupt(retry => {
+    if (runSync(DELETE)) rule = null
+    // В т.ч. маршруты, оставшиеся после падения приложения.
+    if (!retry || hadRoutes || routes.isActive()) {
+      fallback = 'unknown'
+      if (routes.disableSync() !== false) fallback = null
+    }
+    if (rule || fallback) console.error('[KillSwitch] Не удалось снять блокировку полностью')
+  })
 }
-
-function isActive() { return active }
 
 module.exports = {
   prepare, enable, disable, remove, enableSync, disableSync, isActive, buildBlockList, RULE_NAME,

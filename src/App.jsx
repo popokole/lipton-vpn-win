@@ -73,6 +73,8 @@ function LegacyScreen({ onClose, children }) {
 
 export default function App() {
   const [vpnStatus, setVpnStatus] = useState('disconnected')
+  const [guardWarning, setGuardWarning] = useState(false)
+  const [tunnelIssue, setTunnelIssue] = useState(null)
   const [activeServerId, setActiveServerId] = useState(null)
   const [subscriptions, setSubscriptions] = useState([])
   const [pinging, setPinging] = useState(false)
@@ -100,6 +102,49 @@ export default function App() {
   const { theme, setTheme } = useTheme()
   const [maximized, toggleMaximize] = useWindowMaximized()
   usePauseWhenHidden()
+  const pingVersion = useRef(0)
+  const lastProbeSession = useRef(null)
+  const statusVersion = useRef(0)
+  const statusTimer = useRef(null)
+  const invalidateStatus = useCallback(() => {
+    clearTimeout(statusTimer.current)
+    return ++statusVersion.current
+  }, [])
+  useEffect(() => () => { invalidateStatus() }, [invalidateStatus])
+  const applyVpnStatus = useCallback(data => {
+    setTunnelIssue(data.tunnelIssue || null)
+    if (data.qualityOnly) return
+    invalidateStatus()
+    const old = lastProbeSession.current
+    if (!old || old.status !== data.status || old.serverId !== data.serverId ||
+        (data.connectedAt != null && old.connectedAt !== data.connectedAt)) {
+      ++pingVersion.current
+      setPinging(false)
+    }
+    lastProbeSession.current = data
+    setConnectError(null)
+    setVpnStatus(data.status)
+    setGuardWarning(!!data.guardWarning)
+    setActiveServerId(data.serverId || null)
+    if ('connectedAt' in data) setConnectedAt(data.connectedAt || null)
+  }, [invalidateStatus])
+
+  const showConnectError = useCallback((version, message, delayMs) => {
+    if (version !== statusVersion.current) return
+    setVpnStatus('error')
+    setConnectError(message || 'Не удалось подключиться')
+    statusTimer.current = setTimeout(async () => {
+      if (version !== statusVersion.current) return
+      const next = await window.api.vpnStatus().catch(() => null)
+      if (version !== statusVersion.current) return
+      if (next) applyVpnStatus(next)
+      else {
+        setConnectError(null)
+        setVpnStatus('disconnected')
+      }
+    }, delayMs)
+  }, [applyVpnStatus])
+
   const toastTimers = useRef(new Set())
   const installWhenReady = useRef(false)
   const { guest: guestRaw, ready: guestReady, refresh: refreshGuest } = useGuestState()
@@ -121,6 +166,7 @@ export default function App() {
   useEffect(() => () => { toastTimers.current.forEach(clearTimeout) }, [])
 
   useEffect(() => {
+    const version = statusVersion.current
     Promise.all([
       window.api.subList(),
       window.api.vpnStatus(),
@@ -129,9 +175,7 @@ export default function App() {
       window.api.authState(),
     ]).then(([subs, status, ver, fl, auth]) => {
       setSubscriptions(subs || [])
-      setVpnStatus(status?.status || 'disconnected')
-      setActiveServerId(status?.serverId || null)
-      setConnectedAt(status?.connectedAt || null)
+      if (version === statusVersion.current && status) applyVpnStatus(status)
       setVersion(ver || '')
       setFirstLaunch(!!fl)
       setAuthed(!!auth?.authed)
@@ -229,12 +273,7 @@ export default function App() {
   }, [handleGuest, refreshGuest, addToast])
 
   useEffect(() => {
-    const offVpn = window.api.onVpnStatus(data => {
-      setVpnStatus(data.status)
-      setActiveServerId(data.serverId || null)
-      // начало сессии ведёт main: при смене сервера таймер не сбрасывается
-      if ('connectedAt' in data) setConnectedAt(data.connectedAt || null)
-    })
+    const offVpn = window.api.onVpnStatus(applyVpnStatus)
     const offSub = window.api.onSubUpdate(subs => {
       setSubscriptions(subs || [])
     })
@@ -301,54 +340,67 @@ export default function App() {
     [allServers, serverStatus, activeServerId],
   )
 
-  const handleConnect = useCallback(async () => {
-    if (vpnStatus === 'connecting' || vpnStatus === 'disconnecting') return
-    if (vpnStatus === 'connected' || vpnStatus === 'reconnecting') {
-      setVpnStatus('disconnecting')
-      await window.api.vpnDisconnect()
-      return
-    }
-    const targetId = defaultServer(visibleServers, activeServerId)?.id
+  const startConnection = useCallback(async (targetId) => {
     if (!targetId) return
+    const version = invalidateStatus()
+    setActiveServerId(targetId)
+    setConnectError(null)
     setVpnStatus('connecting')
-    const result = await window.api.vpnConnect(targetId)
-    if (!result.success) {
-      setVpnStatus('error')
-      setConnectError(result.error || 'Неизвестная ошибка')
-      setTimeout(async () => {
-        setConnectError(null)
-        const state = await window.api.vpnStatus().catch(() => null)
-        setVpnStatus(s => s === 'error' ? (state?.status || 'disconnected') : s)
-      }, 5000)
-    }
-  }, [vpnStatus, activeServerId, visibleServers])
-
-  const handleSelectServer = useCallback(async (serverId) => {
-    if (['reconnecting', 'connecting', 'disconnecting'].includes(vpnStatus)) return
-    setActiveServerId(serverId)
-    if (vpnStatus === 'connected') {
-      setVpnStatus('connecting')
-      const result = await window.api.vpnConnect(serverId)
-      if (!result.success) {
-        setVpnStatus('error')
-        setConnectError(result.error || null)
-        // Новое ядро при неудачной смене сервера остаётся на прежнем — берём фактический статус.
-        setTimeout(async () => {
-          setConnectError(null)
-          const st = await window.api.vpnStatus().catch(() => null)
-          setVpnStatus(st?.status || 'disconnected')
-          if (st?.serverId) setActiveServerId(st.serverId)
-        }, 2500)
+    const result = await window.api.vpnConnect(targetId).catch(() => ({ success: false }))
+    if (version !== statusVersion.current || result?.success) return
+    if (result?.cancelled || result?.keptPrevious) {
+      const current = await window.api.vpnStatus().catch(() => null)
+      if (version !== statusVersion.current) return
+      if (current) {
+        applyVpnStatus(current)
+        if (result.keptPrevious) addToast('Сервер недоступен. Сохранено предыдущее подключение', 'error')
+        return
       }
     }
-  }, [vpnStatus])
+    showConnectError(version, result?.error, 5000)
+  }, [invalidateStatus, showConnectError, applyVpnStatus, addToast])
+
+  const handleConnect = useCallback(async () => {
+    if (vpnStatus === 'disconnecting') return
+    if (['connected', 'reconnecting', 'connecting'].includes(vpnStatus)) {
+      const version = invalidateStatus()
+      setVpnStatus('disconnecting')
+      const result = await window.api.vpnDisconnect().catch(() => ({ success: false }))
+      if (result?.success === false) showConnectError(version, 'Не удалось отключить VPN', 2500)
+      return
+    }
+    await startConnection(defaultServer(visibleServers, activeServerId)?.id)
+  }, [vpnStatus, activeServerId, visibleServers, invalidateStatus, showConnectError, startConnection])
+
+  const handleSelectServer = useCallback(async (serverId) => {
+    if (vpnStatus === 'disconnecting') return
+    if (['connected', 'connecting', 'reconnecting'].includes(vpnStatus)) {
+      if (serverId !== activeServerId) await startConnection(serverId)
+      return
+    }
+    invalidateStatus()
+    setConnectError(null)
+    if (vpnStatus === 'error') setVpnStatus('disconnected')
+    setActiveServerId(serverId)
+  }, [vpnStatus, activeServerId, invalidateStatus, startConnection])
+
+  const checkServers = useCallback(async (list) => {
+    const version = ++pingVersion.current
+    setPinging(true)
+    try {
+      const results = await Promise.allSettled(list.map(sub => window.api.subPing(sub.id)))
+      if (version === pingVersion.current && results.some(r =>
+        r.status === 'rejected' || (r.value?.success === false && !r.value?.cancelled))) {
+        addToast('Не удалось проверить часть серверов', 'error')
+      }
+    } finally {
+      if (version === pingVersion.current) setPinging(false)
+    }
+  }, [addToast])
 
   const handlePingAll = useCallback(async () => {
-    if (pinging) return
-    setPinging(true)
-    try { await Promise.all(subscriptions.map(sub => window.api.subPing(sub.id))) }
-    finally { setPinging(false) }
-  }, [pinging, subscriptions])
+    if (!pinging) await checkServers(subscriptions)
+  }, [pinging, subscriptions, checkServers])
 
   // «Обновить серверы»: заново тянем подписку (из аккаунта — как при входе,
   // добавленные вручную — по своей ссылке), затем перепроверяем пинг. Список
@@ -366,16 +418,16 @@ export default function App() {
       if (ok) {
         addToast('Список серверов обновлён', 'success')
         const fresh = await window.api.subList()
-        setPinging(true)
-        await Promise.all((fresh || []).map(sub => window.api.subPing(sub.id)))
-        setPinging(false)
+        await checkServers(fresh || [])
       } else {
         addToast('Не удалось обновить серверы. Проверьте интернет и попробуйте ещё раз', 'error')
       }
+    } catch {
+      addToast('Не удалось получить список серверов. Повторите попытку', 'error')
     } finally {
       setRefreshing(false)
     }
-  }, [refreshing, subscriptions, authed, addToast])
+  }, [refreshing, subscriptions, authed, addToast, checkServers])
 
   // Навигация
   const go = useCallback(page => dispatch({ type: 'go', page }), [])
@@ -401,7 +453,7 @@ export default function App() {
   // Данные плиток: статистика ядра (главная и серверы) и «что видят сайты».
   const statsWanted = !top && (nav.page === 'home' || nav.page === 'servers')
   const stats = useVpnStats(!loading && statsWanted && guestMode !== 'ended')
-  const check = useExposure(vpnStatus)
+  const check = useExposure(guardWarning ? 'blocked' : vpnStatus, activeServerId, connectedAt)
   const exposure = useMemo(() => exposureView(check, { on }), [check, on])
   const offer = useMemo(() => bypassOffer(config), [config])
   const cheapest = useMemo(() => cheapestMonthly(config), [config])
@@ -485,6 +537,14 @@ export default function App() {
   }
 
   const notices = []
+  if (guardWarning) {
+    notices.push({ id: 'guard-failed', tone: 'warn', icon: 'shieldOff', title: 'Не удалось проверить Kill Switch', sub: 'Трафик может идти вне VPN. Переподключитесь.' })
+  }
+  if (tunnelIssue && !guardWarning && vpnStatus === 'connected' && !onHome) {
+    notices.push({ id: 'weak-tunnel', tone: 'warn', icon: 'activity',
+      title: tunnelIssue === 'offline' ? 'Нет сети' : 'Проверяем соединение',
+      sub: tunnelIssue === 'offline' ? 'Ждём восстановления сети.' : 'Передача данных прервалась. Повторяем проверку.' })
+  }
   // Kill Switch на главной видно в карточке состояния — уведомление только в других разделах
   if (vpnStatus === 'kill-switch' && !onHome) {
     notices.push({ id: 'kill-switch', tone: 'warn', icon: 'shieldOff', title: 'Kill Switch активен', sub: 'Интернет заблокирован — нажмите «Подключить»' })
@@ -516,7 +576,7 @@ export default function App() {
 
   // Кнопка без серверов: вошедшим — «Оформить подписку» и «15 минут бесплатно»
   // (если сервер их выдаёт и сегодня ещё не брали) или «Ввести промокод».
-  const heroServer = activeServer || defaultServer(visibleServers)
+  const heroServer = activeServer || (on || vpnStatus === 'connecting' ? null : defaultServer(visibleServers))
   const dailyRetry = daily.retryAt && daily.retryAt > now ? daily.retryAt : null
   const dailyOk = !!authed && serverTrialEnabled(config) && !daily.unsupported && !dailyRetry
   let heroCta = null
@@ -646,6 +706,8 @@ export default function App() {
         banners={slotBanners}
         hero={{
           status: vpnStatus,
+          guardWarning,
+          tunnelIssue: vpnStatus === 'connected' ? tunnelIssue : null,
           palette,
           connectedAt,
           tunMode: vpnPrefs.tunMode,

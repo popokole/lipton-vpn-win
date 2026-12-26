@@ -12,13 +12,18 @@ import { lastN, rangeHeights } from '../lib/stats.mjs'
 // только на тарифе «Базовый». При тарифе «Обход» — две группы серверов.
 // Полосу нагрузки не показываем: данных о нагрузке узлов нет.
 
+function vpnWarning(status) {
+  if (status === 'incomplete') return { label: 'Неполная загрузка', hint: 'HTTPS отвечает, но тестовый файл не удалось загрузить полностью.' }
+  if (status === 'unavailable') return { label: 'Нет ответа по HTTPS', hint: 'Не удалось получить ответ по HTTPS через этот сервер.' }
+  return null
+}
+
 function ServerRow({ server, index, active, bypass, onSelect }) {
   const { title, sub } = splitRemark(server.remark)
   const code = flagCode(server.remark)
-  const tag = server.vpnTest === 'incomplete' ? { label: 'файл не загрузился', tone: 'warn' }
-    : server.vpnTest === 'unavailable' ? { label: 'нет ответа', tone: 'warn' }
-      : pingTag(server.ping)
-  const tone = pingTone(server.ping)
+  const warning = vpnWarning(server.vpnTest)
+  const tag = pingTag(server.ping)
+  const tone = warning ? 'warn' : pingTone(server.ping)
   const accent = serverAccent(index, server.ping, bypass)
   return (
     <OptionCard
@@ -28,13 +33,15 @@ function ServerRow({ server, index, active, bypass, onSelect }) {
       style={{ '--i': index + 2 }}
       onClick={() => onSelect(server.id)}
       aria-pressed={active}
+      title={warning?.hint}
     >
       <Flag code={code} size={32} className="srv-row-flag" />
       <span className="srv-row-text">
         <span className="srv-row-title">{title}</span>
         <span className="srv-row-sub">
-          {sub && <>{sub}<span className="srv-row-sep"> · </span></>}
-          <span className={`srv-tag srv-tag--${tag.tone}`}>{tag.label}</span>
+          {warning && <span className="srv-tag srv-tag--warn">{warning.label}</span>}
+          {sub && (warning ? ` · ${sub}` : `${sub} · `)}
+          {!warning && <span className={`srv-tag srv-tag--${tag.tone}`}>{tag.label}</span>}
         </span>
       </span>
       <span className="srv-row-ping">
@@ -47,6 +54,7 @@ function ServerRow({ server, index, active, bypass, onSelect }) {
 }
 
 function AutoCard({ server, active, connected, livePing, pingHistory, exposure, onSelect }) {
+  const warning = vpnWarning(server.vpnTest)
   const ping = active && connected && livePing != null ? livePing : server.ping
   const hist = active && connected ? lastN((pingHistory || []).map(p => p.ms || 0), 16) : []
   const hasLive = hist.some(v => v > 0)
@@ -60,7 +68,8 @@ function AutoCard({ server, active, connected, livePing, pingHistory, exposure, 
       style={{ '--i': 1 }}
       onClick={() => onSelect(server.id)}
       aria-pressed={active}
-      aria-label="Авто-баланс — сам выбирает самый быстрый сервер"
+      aria-label={`Авто-баланс — ${warning?.label || 'сам выбирает самый быстрый сервер'}`}
+      title={warning?.hint}
     >
       <span className="auto-glow" aria-hidden="true"><i /><i /><i /><i /></span>
       <span className="auto-fade" aria-hidden="true" />
@@ -71,7 +80,9 @@ function AutoCard({ server, active, connected, livePing, pingHistory, exposure, 
       <span className="auto-rings" aria-hidden="true"><i /><i /><i /></span>
 
       <span className="auto-top">
-        <span className="auto-chip"><Icon name="star" size={12} stroke={2.2} /><span>Рекомендуем</span></span>
+        {warning
+          ? <span className="scr-pill scr-pill--warn"><Icon name="warning" size={12} />{warning.label}</span>
+          : <span className="auto-chip"><Icon name="star" size={12} stroke={2.2} /><span>Рекомендуем</span></span>}
         {active && <span className="auto-check" aria-hidden="true"><Icon name="check" size={14} stroke={3} /></span>}
       </span>
       <span className="auto-ico" aria-hidden="true"><Icon name="shuffle" size={28} /></span>
