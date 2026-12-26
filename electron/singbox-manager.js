@@ -39,8 +39,8 @@ const READY_TIMEOUT_MS = 15_000
 const PROBE_URLS = ['https://www.gstatic.com/generate_204', 'https://cp.cloudflare.com/generate_204']
 const PROBE_TIMEOUT_MS = 6000
 // Пинг серверов через ядро (в TUN прямое TCP-соединение из приложения попадает
-// в туннель и «отвечает» за 0–2 мс). Обычный HTTP — меньше рукопожатий, ближе к RTT.
-const PING_URL = 'http://cp.cloudflare.com/generate_204'
+// в туннель и «отвечает» за 0–2 мс). Проверяем HTTPS.
+const PING_URL = 'https://cp.cloudflare.com/generate_204'
 const PING_TIMEOUT_MS = 5000
 const TUNNEL_CHECK_INTERVAL_MS = 30_000
 
@@ -199,8 +199,12 @@ function pipeLogs(proc) {
     for (const line of d.toString().split(/\r?\n/)) {
       const t = stripAnsi(line).trim()
       if (!t) continue
-      logger.verbose('[sing-box]', t)
+
       if (/\b(ERROR|FATAL|PANIC)\b/.test(t)) {
+        if (st.status === 'connected') {
+          logger.verbose('[sing-box]', /dns/i.test(t) ? 'dns' : /timeout/i.test(t) ? 'timeout' : 'transport')
+          continue
+        }
         st.lastError = t
         // Ошибки отдельных соединений в рабочем режиме — только в файл.
         if (/\b(FATAL|PANIC)\b/.test(t) || st.status !== 'connected') console.warn('[sing-box]', t)

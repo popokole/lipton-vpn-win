@@ -315,11 +315,16 @@ export default function App() {
     if (!result.success) {
       setVpnStatus('error')
       setConnectError(result.error || 'Неизвестная ошибка')
-      setTimeout(() => { setVpnStatus('disconnected'); setConnectError(null) }, 5000)
+      setTimeout(async () => {
+        setConnectError(null)
+        const state = await window.api.vpnStatus().catch(() => null)
+        setVpnStatus(s => s === 'error' ? (state?.status || 'disconnected') : s)
+      }, 5000)
     }
   }, [vpnStatus, activeServerId, visibleServers])
 
   const handleSelectServer = useCallback(async (serverId) => {
+    if (['reconnecting', 'connecting', 'disconnecting'].includes(vpnStatus)) return
     setActiveServerId(serverId)
     if (vpnStatus === 'connected') {
       setVpnStatus('connecting')
@@ -341,8 +346,8 @@ export default function App() {
   const handlePingAll = useCallback(async () => {
     if (pinging) return
     setPinging(true)
-    await Promise.all(subscriptions.map(sub => window.api.subPing(sub.id)))
-    setPinging(false)
+    try { await Promise.all(subscriptions.map(sub => window.api.subPing(sub.id))) }
+    finally { setPinging(false) }
   }, [pinging, subscriptions])
 
   // «Обновить серверы»: заново тянем подписку (из аккаунта — как при входе,
@@ -595,6 +600,8 @@ export default function App() {
   } else if (nav.page === 'settings') {
     pageEl = (
       <SettingsPage
+        servers={allServers}
+        activeServer={activeServer}
         authed={!!authed}
         plan={plan}
         view={subView}

@@ -48,7 +48,7 @@ async function start(endpoint, socksPort, opts) {
     await runFile(binary, ['check', '-c', configPath], { windowsHide: true, timeout: 8000, signal })
   } catch (error) {
     signal?.throwIfAborted()
-    logger.verbose('[TUN]', error.stderr || error.message)
+    logger.verbose('[TUN]', 'Проверка конфигурации не пройдена')
     throw new Error('Не удалось проверить конфигурацию VPN-адаптера')
   }
   signal?.throwIfAborted()
@@ -63,7 +63,8 @@ async function start(endpoint, socksPort, opts) {
     stream.on('data', chunk => {
       const message = chunk.toString()
       for (const line of message.split(/\r?\n/)) {
-        if (/\b(?:WARN|ERROR|FATAL)\b/.test(line)) logger.verbose('[TUN]', line)
+        const severity = line.match(/\b(ERROR|FATAL)\b/)?.[1]
+        if (severity) logger.verbose('[TUN]', severity, /dns/i.test(line) ? 'dns' : /timeout/i.test(line) ? 'timeout' : 'transport')
       }
       if (session.started) return
       tail = (tail + message).slice(-2048)

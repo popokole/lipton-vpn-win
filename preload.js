@@ -1,4 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
+for (const event of ['online', 'offline']) {
+  window.addEventListener(event, () => ipcRenderer.send('vpn:network-changed'))
+}
 
 contextBridge.exposeInMainWorld('api', {
   // Window controls
@@ -170,6 +173,8 @@ contextBridge.exposeInMainWorld('api', {
   getBypassDomainsMeta: ()       => ipcRenderer.invoke('settings:get-bypass-domains-meta'),
   addBypassDomain:      (domain) => ipcRenderer.invoke('settings:add-bypass-domain', domain),
   removeBypassDomain:   (domain) => ipcRenderer.invoke('settings:remove-bypass-domain', domain),
+  getBackup: () => ipcRenderer.invoke('settings:get-backup'),
+  setBackup: id => ipcRenderer.invoke('settings:set-backup', id),
   getKillSwitch:        ()       => ipcRenderer.invoke('settings:get-kill-switch'),
   setKillSwitch:        (v)      => ipcRenderer.invoke('settings:set-kill-switch', v),
   getAutoConnect:       ()       => ipcRenderer.invoke('settings:get-auto-connect'),

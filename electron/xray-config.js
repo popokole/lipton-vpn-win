@@ -150,7 +150,7 @@ function generateConfig(server, opts = {}) {
   })
 
   return {
-    log: { access: '', error: '', loglevel: 'warning' },
+    log: { access: 'none', error: '', loglevel: 'warning' },
     inbounds: [
       {
         tag: 'socks',

@@ -15,7 +15,9 @@ import { lastN, rangeHeights } from '../lib/stats.mjs'
 function ServerRow({ server, index, active, bypass, onSelect }) {
   const { title, sub } = splitRemark(server.remark)
   const code = flagCode(server.remark)
-  const tag = pingTag(server.ping)
+  const tag = server.vpnTest === 'incomplete' ? { label: 'файл не загрузился', tone: 'warn' }
+    : server.vpnTest === 'unavailable' ? { label: 'нет ответа', tone: 'warn' }
+      : pingTag(server.ping)
   const tone = pingTone(server.ping)
   const accent = serverAccent(index, server.ping, bypass)
   return (
@@ -184,7 +186,7 @@ export default function ServersPage({
           onClick={onPingAll}
           disabled={pinging || refreshing || !servers.length}
         >
-          {pinging ? 'Проверяем…' : 'Проверить пинг'}
+          {pinging ? 'Проверяем…' : 'Проверить VPN'}
         </Button>
       </div>
     </div>
@@ -219,7 +221,7 @@ export default function ServersPage({
     <div className="srv-group">
       <div className="srv-group-head">
         <h2 className="srv-h2">Все серверы</h2>
-        <span className="srv-legend"><Signal level={3} tone="muted" size="xs" /><span>пинг</span></span>
+        <span className="srv-legend" title={on ? 'Проверка HTTPS с учётом текущего подключения' : 'Время ответа HTTPS через каждый профиль'}><Signal level={3} tone="muted" size="xs" /><span>HTTPS</span></span>
       </div>
       <div className="srv-list">{regular.map((s, i) => row(s, i))}</div>
     </div>

@@ -31,7 +31,7 @@ const DEFAULTS = {
 }
 
 // Версия схемы настроек. 2 — новое ядро sing-box и TUN по умолчанию.
-const SETTINGS_VERSION = 3
+const SETTINGS_VERSION = 4
 
 function ensure() {
   fs.mkdirSync(DATA_DIR, { recursive: true })
@@ -183,6 +183,14 @@ function migrate() {
     // failed»), а xray-ядро подключается. Всех переводим на xray, пока sing-box не починят.
     raw.coreLegacy = true
     applied.push('coreLegacy→true')
+  }
+  // TCP connect times from older clients cannot be used to select a VPN route.
+  if (from < 4) {
+    for (const sub of Array.isArray(raw.subscriptions) ? raw.subscriptions : []) {
+      for (const server of Array.isArray(sub?.servers) ? sub.servers : []) {
+        if (server && typeof server === 'object') server.ping = null
+      }
+    }
   }
   raw.settingsVersion = SETTINGS_VERSION
   writeStored({ ...DEFAULTS, ...raw })

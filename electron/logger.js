@@ -5,7 +5,7 @@ const os = require('os')
 const MAX = 500
 const entries = []
 
-const LOG_DIR = path.join(os.homedir(), 'AppData', 'Local', 'LiptonVPN')
+const LOG_DIR = process.env.LIPTON_DATA_DIR || path.join(os.homedir(), 'AppData', 'Local', 'LiptonVPN')
 const LOG_FILE = path.join(LOG_DIR, 'app.log')
 
 // Ротация: при 5 МБ текущий файл становится app.log.1 (прежний .1 удаляется).
@@ -43,7 +43,7 @@ function add(level, args) {
   entries.push({ t: Date.now(), level, msg })
   if (entries.length > MAX) entries.shift()
   const d = new Date()
-  const hms = d.toTimeString().slice(0, 8)
+  const hms = d.toISOString()
   writeToFile(`[${hms}] [${level.toUpperCase()}] ${msg}`)
 }
 
@@ -59,7 +59,7 @@ console.error = (...a) => { add('error', a); _error(...a) }
 function getLogs() {
   return entries.map(e => {
     const d = new Date(e.t)
-    const hms = d.toTimeString().slice(0, 8)
+    const hms = d.toISOString()
     return `[${hms}] [${e.level.toUpperCase()}] ${e.msg}`
   })
 }
@@ -76,7 +76,7 @@ function verbose(...args) {
     typeof a === 'object' ? JSON.stringify(a, null, 0) : String(a)
   ).join(' ')
   const d = new Date()
-  const hms = d.toTimeString().slice(0, 8)
+  const hms = d.toISOString()
   writeToFile(`[${hms}] [VERBOSE] ${msg}`)
 }
 

@@ -18,13 +18,22 @@ async function withManager(run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lipton-legacy-test-'))
   const calls = []
   const mock = {
+    children: [],
+    firewall: {
+      prepare: async () => { calls.push('prepare'); return true },
+      enableSync: () => { calls.push('lock'); return true },
+      enable: async () => { calls.push('update'); return true },
+      disable: async () => { calls.push('unlock'); return true },
+      remove: async () => { calls.push('remove'); return true },
+    },
     tun: {
       resolveEndpoint: async () => '192.0.2.10',
-      start: async () => { calls.push('tun start') },
+      start: async (_, __, opts) => { mock.exitTun = opts.onExit; calls.push('tun start') },
       stop: async () => { calls.push('tun stop') },
     },
     spawn: () => {
       const child = new EventEmitter()
+      mock.children.push(child)
       child.pid = 100
       child.exitCode = null
       child.signalCode = null
@@ -45,6 +54,7 @@ async function withManager(run) {
     if (parent?.filename === filename) {
       if (id === 'child_process') return { spawn: (...params) => mock.spawn(...params) }
       if (id === './tun-manager') return mock.tun
+      if (id === './firewall-guard') return mock.firewall
       if (id === './system-proxy') {
         return {
           setProxy: () => { calls.push('proxy set'); return true },
@@ -199,3 +209,130 @@ test('subscription URL migration preserves the token and only rewrites known leg
   }
   assert.throws(() => validateUrl('https://api.onlinemeetgb.online.evil.invalid/ABC'))
 })
+for (const cause of ['xray', 'tun']) {
+  test(cause + ' exit protects before teardown, retests both paths and ignores stale exits', { timeout: 2500 },
+    () => withManager(async (manager, { mock, dataDir, calls }) => {
+      manager.setKillSwitch(true)
+      const done = Promise.withResolvers()
+      const opts = {
+        tunMode: true, dataDir, retryDelays: [1], probeLegacy: async mode => calls.push(mode),
+        onReconnecting: () => calls.push('reconnecting'), onReconnected: done.resolve,
+      }
+      await manager.connect({ ...server, id: 'one' }, opts)
+      const oldExit = mock.exitTun
+      calls.length = 0
+      if (cause === 'xray') mock.children[0].emit('exit', 1)
+      else oldExit()
+      assert.equal(calls[0], 'lock')
+      assert.equal(manager.getStatus(), 'reconnecting')
+      assert.equal(await done.promise, 'one')
+      assert.equal(manager.getStatus(), 'connected')
+      assert.deepEqual(calls.slice(-4), ['proxy', 'tun start', 'unlock', 'tun'])
+      oldExit()
+      assert.equal(manager.getStatus(), 'connected')
+      assert.equal(mock.children.length, 2)
+    }))
+}
+
+test('manual stop interrupts an offline recovery and clears the guard', { timeout: 1500 }, () =>
+  withManager(async (manager, { mock, dataDir, calls }) => {
+    manager.setKillSwitch(true)
+    await manager.connect(server, { dataDir, tunMode: true, retryDelays: [0], online: () => false, probeLegacy: async () => {} })
+    mock.exitTun()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    await manager.disconnect()
+    assert.equal(manager.getStatus(), 'disconnected')
+    assert.equal(mock.children.length, 1)
+    assert.equal(calls.at(-1), 'remove')
+  }))
+
+test('failed recovery retains TUN guard until explicit disconnect', { timeout: 2500 }, () =>
+  withManager(async (manager, { mock, dataDir, calls }) => {
+    manager.setKillSwitch(true)
+    const done = Promise.withResolvers()
+    await manager.connect(server, {
+      dataDir, tunMode: true, retryDelays: [0, 0], onKillSwitch: done.resolve,
+      probeLegacy: async mode => { if (mode === 'tun' && mock.children.length > 1) throw Error('timeout') },
+    })
+    mock.exitTun()
+    await done.promise
+    assert.equal(manager.isKillSwitchEngaged(), true)
+    assert.equal(manager.getStatus(), 'disconnected')
+    assert.ok(calls.lastIndexOf('lock') > calls.lastIndexOf('unlock'))
+    await manager.disconnect()
+    assert.equal(manager.isKillSwitchEngaged(), false)
+    assert.equal(calls.at(-1), 'remove')
+  }))
+
+test('only use chosen backup after two failed retries', { timeout: 2500 }, () =>
+  withManager(async (manager, { mock, dataDir }) => {
+    const done = Promise.withResolvers()
+    await manager.connect(server, {
+      dataDir, retryDelays: [0, 0, 0], onReconnected: done.resolve,
+      backup: () => ({ ...server, address: 'backup.invalid', id: 'backup' }),
+      probeLegacy: async () => { if ([2, 3].includes(mock.children.length)) throw Error('timeout') },
+    })
+    manager.recover('traffic')
+    assert.equal(await done.promise, 'backup')
+    assert.equal(manager.currentServer().address, 'backup.invalid')
+  }))
+
+test('manual profile switch rolls back when the next profile fails', () =>
+  withManager(async (manager, { dataDir }) => {
+    await manager.connect({ ...server, id: 'A' }, { dataDir, probeLegacy: async () => {} })
+    const result = await manager.connect({ ...server, id: 'B' }, { dataDir, probeLegacy: async () => { throw Error('timeout') } })
+    assert.equal(result.keptPrevious, true)
+    assert.equal(manager.getStatus(), 'connected')
+    assert.equal(manager.currentServer().id, 'A')
+  }))
+test('isolated Windows Xray restart preserves the profile and restores HTTP proxy service', {
+  timeout: 18000, skip: process.platform !== 'win32',
+}, () => withManager(async (manager, { mock, dataDir }) => {
+  const http = require('node:http')
+  const { once } = require('node:events')
+  const { spawn } = require('node:child_process')
+  const { randomUUID } = require('node:crypto')
+  const local = '127.0.0.1'
+  const service = http.createServer((req, res) => res.end('local-only'))
+  const ports = [service, http.createServer(), http.createServer()]
+  const children = []
+  mock.spawn = (...args) => {
+    const child = spawn(...args)
+    children.push(child)
+    return child
+  }
+  try {
+    for (const listener of ports) {
+      listener.listen(0, local)
+      await once(listener, 'listening')
+    }
+    const [, httpPort, socksPort] = ports.map(s => s.address().port)
+    await Promise.all(ports.slice(1).map(s => new Promise(resolve => s.close(resolve))))
+    const ready = Promise.withResolvers()
+    let passed = 0
+    const result = await manager.connect({ ...server, id: 'local', uuid: randomUUID(), address: local, port: 1 }, {
+      dataDir, httpPort, socksPort, retryDelays: [50, 100], bypassRu: false,
+      onReconnected: ready.resolve, onUnexpectedDisconnect: () => ready.reject(Error('restart failed')),
+      // The private address rule is direct. This isolates process lifecycle from external networks.
+      probeLegacy: async () => {
+        const res = await new Promise((resolve, reject) => {
+          http.get({ host: local, port: httpPort, path: 'http://127.0.0.1:' + service.address().port + '/probe',
+            agent: false, signal: AbortSignal.timeout(2000) }, resolve).on('error', reject)
+        })
+        let body = ''
+        for await (const chunk of res) body += chunk
+        assert.equal(body, 'local-only')
+        passed++
+      },
+    })
+    assert.deepEqual(result, { success: true })
+    assert.equal(children.length, 1)
+    children[0].kill()
+    assert.equal(await ready.promise, 'local')
+    assert.equal(passed, 2)
+    assert.equal(manager.getStatus(), 'connected')
+  } finally {
+    await manager.disconnect()
+    for (const listener of ports) if (listener.listening) listener.close()
+  }
+}))

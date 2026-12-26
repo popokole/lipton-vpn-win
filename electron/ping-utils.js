@@ -10,9 +10,10 @@
 const SAMPLES = 3
 const CONCURRENCY = 3
 
-// Один «адрес» для замера: сервер, порт и SNI (разные SNI — разные инбаунды).
+// Only display fields may differ. Never log the connection identity.
 function endpointKey(server) {
-  return `${server.address}:${server.port}:${server.sni || ''}`
+  const { id, remark, ping, vpnTest, ...profile } = server
+  return JSON.stringify(profile)
 }
 
 /**

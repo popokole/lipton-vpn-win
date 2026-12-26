@@ -89,13 +89,14 @@ test('трей: знак-логотип PNG 16 и 32 px для всех сост
   assert.notDeepEqual(makeLogoPng(16, 'connected'), makeLogoPng(16, 'disconnected'))
 })
 
-test('настройки: тема и размер окна — новые ключи без смены версии схемы', () => {
+test('миграция сохраняет настройки окна, авторизацию и профили, сбрасывает TCP-замеры', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lipton-settings-'))
   try {
     // Старый settings.json версии 2 без новых ключей — получает значения по умолчанию,
     // миграция ничего не перезаписывает (токены и подписки целы).
     const file = path.join(dir, 'settings.json')
-    fs.writeFileSync(file, JSON.stringify({ settingsVersion: 2, tunMode: false, auth: { access: 'x' } }))
+    fs.writeFileSync(file, JSON.stringify({ settingsVersion: 2, tunMode: false, auth: { access: 'x' },
+      subscriptions: [{ servers: [{ id: 'one', ping: 0 }] }] }))
     const script = `
       const sm = require(${JSON.stringify(path.join(__dirname, '..', 'electron', 'settings-manager.js'))})
       const applied = sm.migrate()
@@ -108,7 +109,8 @@ test('настройки: тема и размер окна — новые кл�
       env: { ...process.env, LIPTON_DATA_DIR: dir }, encoding: 'utf-8',
     }))
     assert.deepEqual(out.applied, ['coreLegacy→true'])
-    assert.equal(out.version, 3)
+    assert.equal(out.version, 4)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)).subscriptions, [{ servers: [{ id: 'one', ping: null }] }])
     assert.equal(out.theme, ws.DEFAULT_THEME)
     assert.equal(out.bounds, null)
     assert.equal(out.tun, false)

@@ -41,7 +41,7 @@ export function defaultServer(servers, preferredId) {
   if (preferred) return preferred
   const auto = list.find(s => isAutoBalance(s.remark))
   if (auto) return auto
-  const pinged = list.filter(s => typeof s.ping === 'number').sort((a, b) => a.ping - b.ping)
+  const pinged = list.filter(s => typeof s.ping === 'number' && s.vpnTest !== 'incomplete').sort((a, b) => a.ping - b.ping)
   return pinged[0] || list[0] || null
 }
 

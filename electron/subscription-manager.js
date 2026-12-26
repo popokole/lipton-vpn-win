@@ -1,10 +1,9 @@
 const https = require('https')
 const http = require('http')
-const net = require('net')
 const os = require('os')
 const { URL } = require('url')
 const crypto = require('crypto')
-const { measureServers } = require('./ping-utils')
+const { endpointKey } = require('./ping-utils')
 
 const SUBSCRIPTION_DOMAIN = 'api.onlinemeetgb.online'
 const LEGACY_DOMAINS = ['api.videoload.tech', 'sub.popokole.online']
@@ -302,25 +301,27 @@ async function refresh(sub, subscriptions) {
   return { success: true, subscriptions: updated }
 }
 
-function pingServer(address, port) {
-  return new Promise(resolve => {
-    const start = Date.now()
-    const sock = new net.Socket()
-    sock.setTimeout(3000)
-    sock.connect(port, address, () => { sock.destroy(); resolve(Date.now() - start) })
-    sock.on('error', () => { sock.destroy(); resolve(null) })
-    sock.on('timeout', () => { sock.destroy(); resolve(null) })
-  })
+// A long test can overlap a subscription refresh or removal. Merge only the
+// measured values of profiles still present and unchanged at completion.
+async function pingAll(sub, subscriptions, measure) {
+  const pings = await measure(sub.servers)
+  if (!pings) return { success: false }
+  const latest = typeof subscriptions === 'function' ? subscriptions() : subscriptions
+  return { success: true, subscriptions: applyPings(latest, sub, pings) }
 }
 
-// pingFn(servers) → { [id]: мс | null } — замер через ядро VPN (в TUN прямое
-// TCP-соединение из приложения уходит в туннель и показывает 0–2 мс у любого сервера).
-async function pingAll(sub, subscriptions, pingFn = null) {
-  const list = sub.servers || []
-  const pings = pingFn ? await pingFn(list) : await measureServers(list, s => pingServer(s.address, s.port))
-  const servers = list.map(s => ({ ...s, ping: pings?.[s.id] ?? null }))
-  const updated = subscriptions.map(s => s.id === sub.id ? { ...s, servers } : s)
-  return { success: true, subscriptions: updated }
+function applyPings(subscriptions, snapshot, pings) {
+  const keys = new Map(snapshot.servers.map(server => [server.id, endpointKey(server)]))
+  return subscriptions.map(sub => sub.id !== snapshot.id ? sub : {
+    ...sub,
+    servers: sub.servers.map(server => {
+      if (keys.get(server.id) !== endpointKey(server)) return server
+      const value = pings[server.id]
+      if (value == null) return { ...server, ping: null, vpnTest: 'unavailable' }
+      if (typeof value === 'object') return { ...server, ...value }
+      return { ...server, ping: value, vpnTest: 'ok' }
+    }),
+  })
 }
 
 module.exports = { SUBSCRIPTION_DOMAIN, normalizeUrl, validateUrl, fetchAndParse, add, refresh, pingAll, parseUri, parseSubscriptionServers, getHwid }

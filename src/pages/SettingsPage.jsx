@@ -232,6 +232,7 @@ function normalizeNotif(p) {
 }
 
 export default function SettingsPage({
+  servers = [], activeServer,
   authed, plan, view, theme, onTheme, onOpen, onLogin, onLogout, onToast, vpnStatus, version, sheet,
   guest = null, onAuth = () => {},
 }) {
@@ -241,6 +242,14 @@ export default function SettingsPage({
   // ── Параметры VPN и приложения ──
   const [prefs, setPrefs] = useState({ tunMode: true, bypassRu: true, killSwitch: false, autoConnect: false, autostart: false, notifications: true })
   const [modeChanged, setModeChanged] = useState(false)
+  const [backup, setBackup] = useState('')
+  async function chooseBackup(event) {
+    const id = event.target.value
+    try {
+      await window.api.setBackup(id)
+      setBackup(id)
+    } catch { onToast('Не удалось сохранить резервный сервер', 'error') }
+  }
   const [domains, setDomains] = useState([])
   const [logs, setLogs] = useState([])
   const [copied, setCopied] = useState(false)
@@ -266,6 +275,7 @@ export default function SettingsPage({
   useEffect(() => {
     const api = window.api
     if (!api) return
+    api.getBackup?.().then(id => { if (alive.current) setBackup(id) }).catch(() => {})
     Promise.all([
       api.getTunMode?.(), api.getBypassRu?.(), api.getKillSwitch?.(), api.getAutoConnect?.(),
       api.getAutostart?.(), api.getNotifications?.(),
@@ -582,7 +592,7 @@ export default function SettingsPage({
               <ToggleRow
                 icon="plug"
                 title="Kill switch"
-                sub="Блокирует сеть при обрыве VPN"
+                sub={prefs.tunMode ? 'Защита при обрыве VPN' : 'Только для программ с системным прокси'}
                 value={prefs.killSwitch}
                 onChange={setPref('killSwitch', v => window.api?.setKillSwitch?.(v))}
               />
@@ -593,6 +603,19 @@ export default function SettingsPage({
                 value={prefs.autoConnect}
                 onChange={setPref('autoConnect', v => window.api?.setAutoConnect?.(v))}
               />
+              <Row icon="activity" title="Резервный сервер"
+                sub="Xray · после двух неудачных попыток. Нужен другой адрес в той же подписке.">
+                <select aria-label="Резервный сервер" value={backup} onChange={chooseBackup}
+                  style={{ marginTop: 8, maxWidth: '100%', padding: '6px 8px', borderRadius: 8, font: 'inherit', colorScheme: 'light dark' }}>
+                  <option value="">Не переключать</option>
+                  {servers.map(server => (
+                    <option key={server.id} value={server.id}
+                      disabled={!!activeServer && (server.subId !== activeServer.subId || server.address === activeServer.address)}>
+                      {server.remark || server.address}
+                    </option>
+                  ))}
+                </select>
+              </Row>
               <ToggleRow
                 icon="power"
                 title="Запускать вместе с Windows"
