@@ -560,7 +560,7 @@ export default function App() {
   if (update) {
     notices.push({
       id: 'update', tone: 'ok', icon: 'download', title: 'Обновление готово',
-      sub: `Версия ${update.version} загружена`,
+      sub: `Версия ${update.version} загружена. При установке VPN отключится и приложение перезапустится.`,
       action: { label: 'Установить', onClick: () => window.api.installUpdate() },
     })
   } else if (updateAvailable) {

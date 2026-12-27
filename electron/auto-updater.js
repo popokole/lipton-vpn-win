@@ -1,10 +1,31 @@
+let onInstall = () => {}
+
 function setupAutoUpdater(mainWindow) {
   const { autoUpdater } = require('electron-updater')
+  const { app } = require('electron')
   autoUpdater.autoDownload = true
   autoUpdater.autoInstallOnAppQuit = true
   autoUpdater.allowPrerelease = false
 
-  const send = (event, data) => mainWindow?.webContents.send('updater:' + event, data)
+  const send = (event, data) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send('updater:' + event, data)
+    }
+  }
+
+  if (app.isPackaged && process.platform === 'win32' && !process.env.PORTABLE_EXECUTABLE_FILE) {
+    try {
+      const { createReporter, trackUpdates, postEvent } = require('./update-stats')
+      const api = require('./api-client')
+      const reporter = createReporter({
+        dir: require('./settings-manager').getDataDir(),
+        version: app.getVersion(),
+        access: () => api.getTokens()?.access,
+        send: (token, event) => postEvent(api.API_BASE, token, event),
+      })
+      onInstall = trackUpdates({ updater: autoUpdater, app, reporter })
+    } catch { /* Reporting is optional. Leave the updater available. */ }
+  }
 
   autoUpdater.on('checking-for-update', () => send('status', { event: 'checking' }))
   autoUpdater.on('update-not-available', () => send('status', { event: 'latest' }))
@@ -23,4 +44,11 @@ function setupAutoUpdater(mainWindow) {
   setInterval(() => autoUpdater.checkForUpdates().catch(() => {}), 2 * 60 * 60 * 1000)
 }
 
-module.exports = { setupAutoUpdater }
+function installUpdate() {
+  onInstall()
+  // The caller has already disconnected the tunnel and released the window.
+  // A deliberate click installs silently and relaunches. Tray exit stays closed.
+  require('electron-updater').autoUpdater.quitAndInstall(true, true)
+}
+
+module.exports = { setupAutoUpdater, installUpdate }

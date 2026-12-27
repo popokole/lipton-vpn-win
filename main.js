@@ -20,7 +20,7 @@ const { makeLogoPng } = require('./electron/tray-icon')
 const { createStats } = require('./electron/vpn-stats')
 const guestTrial = require('./electron/guest-trial')
 const bypassDomains = require('./electron/bypass-domains')
-const { setupAutoUpdater } = require('./electron/auto-updater')
+const { setupAutoUpdater, installUpdate } = require('./electron/auto-updater')
 const { guardWindow } = require('./electron/window-guard')
 
 const isDev = process.env.ELECTRON_IS_DEV === '1'
@@ -1998,7 +1998,7 @@ const shutdown = require('./electron/shutdown').createShutdown({
   emergency: emergencyCleanup,
   finish(install) {
     if (install) {
-      try { require('electron-updater').autoUpdater.quitAndInstall(); return }
+      try { installUpdate(); return }
       catch { console.warn('[Quit] Не удалось запустить обновление') }
     }
     app.quit()
