@@ -39,6 +39,65 @@ function fixture(ses = mockSession(), fromPartition = () => ses) {
   }
 }
 
+test('ядро TUN принимает целый проверенный файл и закрывает неиспользованные запросы', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { probeTunCore, ses } = fixture()
+  ses.respond = () => new Response(new Uint8Array(16384).fill(48))
+  await probeTunCore(18900, new AbortController().signal)
+  t.mock.timers.tick(13000)
+  await tick()
+  assert.equal(ses.proxy.proxyRules, '127.0.0.1:18900')
+  assert.equal(ses.calls.length, 1)
+  assert.ok(ses.calls[0].signal.aborted)
+  assert.equal(ses.calls[0].redirect, 'error')
+  assert.equal(ses.closes, 2)
+})
+
+test('ядро TUN отвергает подмену, усечённый резерв и код 204 вместо файла', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { probeTunCore, ses } = fixture()
+  ses.respond = () => [null, new Response(new Uint8Array(16384)), new Response(new Uint8Array(16384)), ok][ses.calls.length]
+  const failed = assert.rejects(probeTunCore(18900, new AbortController().signal), { name: 'AggregateError' })
+  await tick()
+  t.mock.timers.tick(3200)
+  await failed
+  assert.deepEqual(ses.calls.map(c => new URL(c.url).hostname), ['speed.cloudflare.com', 'code.jquery.com', 'ajax.googleapis.com'])
+  assert.ok(ses.calls.every(call => call.signal.aborted))
+})
+
+test('ядро TUN запускает два резерва до истечения единого лимита в 12 секунд', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { probeTunCore, ses } = fixture()
+  ses.respond = hang
+  const p = assert.rejects(probeTunCore(18900, new AbortController().signal), /Истекло время/)
+  await tick()
+  assert.equal(ses.calls.length, 1)
+  t.mock.timers.tick(1300)
+  await tick()
+  assert.equal(ses.calls.length, 2)
+  t.mock.timers.tick(1900)
+  await tick()
+  assert.equal(ses.calls.length, 3)
+  t.mock.timers.tick(8800)
+  await p
+  assert.ok(ses.calls.every(call => call.signal.aborted))
+})
+
+test('при отмене предварительной проверки ядра TUN резерв не запускается', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { probeTunCore, ses } = fixture()
+  ses.respond = hang
+  const ctrl = new AbortController()
+  const p = assert.rejects(probeTunCore(18900, ctrl.signal), { name: 'AbortError' })
+  await tick()
+  ctrl.abort()
+  await p
+  t.mock.timers.tick(12001)
+  await tick()
+  assert.equal(ses.calls.length, 1)
+  assert.ok(ses.calls[0].signal.aborted)
+})
+
 test('отмена до проверки 204 не создаёт сессию', async () => {
   let created = 0
   const { probeLegacy } = fixture(undefined, () => { created++; return mockSession() })

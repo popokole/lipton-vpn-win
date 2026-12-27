@@ -112,6 +112,169 @@ test('TUN reports connected only after both traffic probes', () => withManager(a
   assert.deepEqual(calls, ['probe proxy', 'tun start', 'probe tun'])
 }))
 
+function verifiedTun(dataDir, calls, overrides = {}) {
+  return {
+    dataDir, tunMode: true, verifyTransferOnConnect: true,
+    probeLegacy: async mode => { calls.push('old-' + mode); throw Error('204 failed') },
+    probeBody: async (_port, _signal, slot) => calls.push('body-' + slot),
+    probeTun: async ({ slot, transfer }) => calls.push(slot + '-' + transfer),
+    ...overrides,
+  }
+}
+
+test('Xray TUN: wait for a file on the adapter, without requiring the two 204 services', () =>
+  withManager(async (manager, { dataDir, calls }) => {
+    const ready = Promise.withResolvers()
+    const download = Promise.withResolvers()
+    const connecting = manager.connect(server, verifiedTun(dataDir, calls, {
+      probeTun: async ({ slot, transfer, signal }) => {
+        ready.resolve({ slot, transfer, signal })
+        await download.promise
+      },
+    }))
+    const check = await ready.promise
+    assert.deepEqual(calls, ['body-connect', 'tun start'])
+    assert.equal(check.slot, 'connect')
+    assert.equal(check.transfer, true)
+    assert.equal(check.signal.aborted, false)
+    assert.equal(manager.getStatus(), 'connecting')
+    download.resolve()
+    assert.deepEqual(await connecting, { success: true })
+    assert.equal(manager.getStatus(), 'connected')
+  }))
+
+test('Xray TUN: watch recovers from blocked 204 sites, a truncated transfer forces another complete test', () =>
+  withManager(async (manager, { dataDir, calls }) => {
+    let badFile = false
+    const opts = verifiedTun(dataDir, calls, {
+      probeTun: async ({ slot, transfer }) => {
+        calls.push(slot + '-' + transfer)
+        if (badFile) throw Object.assign(Error('truncated'), { code: 'TUN_TRANSFER' })
+      },
+    })
+    await manager.connect(server, opts)
+    calls.length = 0
+    assert.deepEqual(await manager.checkTunnel(), { ok: true })
+    assert.deepEqual(calls, ['watch-false', 'old-proxy', 'body-watch-core'])
+    badFile = true
+    assert.deepEqual(await manager.checkTunnel(undefined, true), { ok: false, reason: 'body' })
+    badFile = false
+    calls.length = 0
+    assert.deepEqual(await manager.checkTunnel(), { ok: true })
+    assert.deepEqual(calls, ['watch-true', 'old-proxy', 'body-watch-core'])
+    assert.equal(manager.getStatus(), 'connected')
+  }))
+
+test('Xray TUN: route error is preserved without switching to proxy', () =>
+  withManager(async (manager, { dataDir, calls }) => {
+    const result = await manager.connect(server, verifiedTun(dataDir, calls, {
+      probeTun: async () => { throw Object.assign(Error('no TUN'), { code: 'TUN_ROUTE' }) },
+    }))
+    assert.deepEqual(result, { success: false, errorCode: 'TUN_ROUTE', error: 'no TUN' })
+    assert.equal(manager.getStatus(), 'disconnected')
+    assert.deepEqual(calls, ['body-connect', 'tun start', 'tun stop', 'xray stop'])
+  }))
+
+test('Xray TUN: cancelling a file in progress tears down both processes', { timeout: 2500 }, () =>
+  withManager(async (manager, { dataDir, calls }) => {
+    const entered = Promise.withResolvers()
+    const connecting = manager.connect(server, verifiedTun(dataDir, calls, {
+      probeTun: async ({ signal }) => {
+        entered.resolve(signal)
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+      },
+    }))
+    const signal = await entered.promise
+    await manager.disconnect()
+    assert.equal((await connecting).success, false)
+    assert.equal(signal.aborted, true)
+    assert.equal(manager.getStatus(), 'disconnected')
+    assert.deepEqual(calls, ['body-connect', 'tun start', 'tun stop', 'xray stop'])
+  }))
+
+test('Xray TUN: failed profile is locked before teardown and previous profile is revalidated', () =>
+  withManager(async (manager, { dataDir, calls }) => {
+    manager.setKillSwitch(true)
+    const previous = verifiedTun(dataDir, calls)
+    assert.equal((await manager.connect({ ...server, id: 'A' }, previous)).success, true)
+    calls.length = 0
+    const result = await manager.connect({ ...server, id: 'B' }, verifiedTun(dataDir, calls, {
+      probeTun: async () => {
+        calls.push('B failed')
+        throw Object.assign(Error('dns'), { code: 'TUN_DNS' })
+      },
+    }))
+    assert.deepEqual(result, { success: false, keptPrevious: true, error: 'dns', errorCode: 'TUN_DNS' })
+    const failure = calls.indexOf('B failed')
+    assert.ok(failure > 0)
+    assert.deepEqual(calls.slice(failure + 1, failure + 3), ['lock', 'tun stop'])
+    assert.deepEqual(calls.slice(-3), ['tun start', 'unlock', 'connect-true'])
+    assert.ok(!calls.includes('proxy set'))
+    assert.equal(manager.getStatus(), 'connected')
+    assert.equal(manager.currentServer().id, 'A')
+  }))
+
+test('Xray TUN: wait for the interface under guard and pass the remaining budget to the transfer', { timeout: 2500 }, () =>
+  withManager(async (manager, { dataDir, calls, mock }) => {
+    manager.setKillSwitch(true)
+    const done = Promise.withResolvers()
+    const ready = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    await manager.connect(server, verifiedTun(dataDir, calls, {
+      retryDelays: [0], onReconnected: done.resolve, onKillSwitch: () => done.reject(Error('recovery failed')),
+      waitForTunAdapter: async signal => { entered.resolve(signal); return ready.promise },
+      probeTun: async ({ deadline }) => calls.push('file-' + deadline),
+    }))
+    mock.exitTun()
+    const signal = await entered.promise
+    assert.equal(signal.aborted, false)
+    assert.equal(manager.getStatus(), 'reconnecting')
+    assert.ok(calls.includes('lock'))
+    assert.ok(!calls.includes('unlock'))
+    ready.resolve(12345)
+    await done.promise
+    assert.deepEqual(calls.slice(-2), ['unlock', 'file-12345'])
+  }))
+
+test('Xray TUN: no temporary unlock if the adapter did not receive an address', { timeout: 2500 }, () =>
+  withManager(async (manager, { dataDir, calls, mock }) => {
+    manager.setKillSwitch(true)
+    const done = Promise.withResolvers()
+    await manager.connect(server, verifiedTun(dataDir, calls, {
+      retryDelays: [0], onKillSwitch: done.resolve,
+      waitForTunAdapter: async () => { throw Object.assign(Error('no address'), { code: 'TUN_ROUTE' }) },
+    }))
+    mock.exitTun()
+    await done.promise
+    assert.ok(!calls.includes('unlock'))
+    assert.ok(!calls.includes('recovery-true'))
+    assert.equal(manager.isKillSwitchEngaged(), true)
+  }))
+
+test('Xray TUN: failed revalidation during recovery keeps Kill Switch engaged', { timeout: 2500 }, () =>
+  withManager(async (manager, { dataDir, calls, mock }) => {
+    manager.setKillSwitch(true)
+    const done = Promise.withResolvers()
+    await manager.connect(server, verifiedTun(dataDir, calls, {
+      retryDelays: [0], onKillSwitch: done.resolve,
+      probeTun: async ({ slot, transfer }) => {
+        if (slot === 'recovery') {
+          calls.push('file-' + transfer)
+          throw Object.assign(Error('https'), { code: 'TUN_HTTPS' })
+        }
+      },
+    }))
+    mock.exitTun()
+    await done.promise
+    assert.equal(manager.isKillSwitchEngaged(), true)
+    const i = calls.indexOf('file-true')
+    assert.ok(i > 1)
+    assert.deepEqual(calls.slice(i - 1, i + 3), ['unlock', 'file-true', 'lock', 'tun stop'])
+    assert.ok(!calls.includes('proxy set'))
+    await manager.disconnect()
+    assert.equal(calls.at(-1), 'remove')
+  }))
+
 test('disconnect cancels an in-flight probe and cleans up Xray', () => withManager(async (manager, { calls, dataDir }) => {
   let probing
   const enteredProbe = new Promise(resolve => { probing = resolve })

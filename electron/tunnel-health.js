@@ -82,7 +82,8 @@ function createHealthMonitor({ getCore, online, onQuality, interval = 45000, ret
   }
 }
 
-function retryable(error) {
+function retryable(error, code) {
+  if (['TUN_ROUTE', 'TUN_DNS', 'TUN_HTTPS', 'TUN_TRANSFER'].includes(code)) return true
   return /сервер не отвечает|не ответило вовремя|завершилось при запуске|enotfound|network|eai_again|через vpn-адаптер не проходит|определить ipv4-адрес|xray (завершился|остановился|не запустился)|остановились во время подключения/i.test(String(error))
 }
 

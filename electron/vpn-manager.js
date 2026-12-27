@@ -274,24 +274,40 @@ async function checkTunnel(signal, suspect) {
   try {
     const { opts } = session.job
     signal.throwIfAborted()
-    await opts.probeLegacy(session.mode, session.probePort, signal, 'watch')
+    const verifyTun = session.mode === 'tun' && typeof opts.probeTun === 'function'
+    const transfer = suspect || session.bodyFailed || Date.now() >= session.nextDownload
+    if (verifyTun) {
+      await opts.probeTun({ signal, slot: 'watch', transfer })
+    } else {
+      await opts.probeLegacy(session.mode, session.probePort, signal, 'watch')
+    }
     signal.throwIfAborted()
     if (session.mode === 'tun') {
-      await opts.probeLegacy('proxy', session.probePort, signal, 'watch-core')
+      try {
+        await opts.probeLegacy('proxy', session.probePort, signal, 'watch-core')
+      } catch (error) {
+        signal.throwIfAborted()
+        // Недоступность обоих сайтов с ответом 204 не означает отказ Xray.
+        if (!verifyTun || !opts.probeBody) throw error
+        checkingBody = true
+        await opts.probeBody(session.probePort, signal, 'watch-core')
+      }
       signal.throwIfAborted()
     }
-    if (opts.probeBody && (suspect || session.bodyFailed || Date.now() >= session.nextDownload)) {
-      // probeBody уже проверяет два источника. Ответ 204 не подтверждает передачу данных.
-      checkingBody = true
-      await opts.probeBody(session.probePort, signal)
-      signal.throwIfAborted()
+    if (transfer && (verifyTun || opts.probeBody)) {
+      // TUN уже проверил загрузку через всю цепочку, включая Xray.
+      if (!verifyTun) {
+        checkingBody = true
+        await opts.probeBody(session.probePort, signal)
+        signal.throwIfAborted()
+      }
       session.bodyFailed = false
       session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
     }
     return { ok: true }
-  } catch {
+  } catch (error) {
     if (signal.aborted || session !== active || status !== 'connected') return { ok: true, skipped: true }
-    if (!checkingBody) return { ok: false }
+    if (!checkingBody && error?.code !== 'TUN_TRANSFER') return { ok: false }
     session.bodyFailed = true
     return { ok: false, reason: 'body' }
   }
@@ -374,12 +390,14 @@ function connect(server, opts = {}) {
       return { success: true }
     } catch (error) {
       if (job !== intent) return { success: false, error: 'Подключение отменено' }
+      const failure = { success: false, error: error.message }
+      if (/^TUN_(ROUTE|DNS|HTTPS|TRANSFER)$/.test(error.code)) failure.errorCode = error.code
       if (previous && previous.server.id !== server.id) {
         job.server = previous.server
         job.opts = previous.opts
         try {
           await startSession(job, job.server)
-          return { success: false, keptPrevious: true, error: error.message }
+          return { ...failure, keptPrevious: true }
         } catch { /* keep protection on failure */ }
       }
       if (job === intent) {
@@ -387,7 +405,7 @@ function connect(server, opts = {}) {
         status = 'disconnected'
         notifyDisconnect(job, false)
       }
-      return { success: false, error: error.message }
+      return failure
     }
   })
 }
@@ -460,9 +478,14 @@ async function startSession(job, server, requireBody = false) {
     await waitForXray(proc, signal)
     proc.once('exit', () => unexpectedExit(session, 'xray-exit'))
 
+    const verifyTun = mode === 'tun' && typeof opts.probeTun === 'function'
     if (typeof opts.probeLegacy !== 'function') throw new Error('Проверка VPN недоступна')
-    await opts.probeLegacy('proxy', probePort, signal)
-    signal.throwIfAborted()
+    // В TUN перед изменением маршрутов проверяем Xray реальной загрузкой.
+    // Успех двух отдельных сайтов с кодом 204 для неё не требуется.
+    if (!verifyTun || !(requireBody || opts.verifyTransferOnConnect)) {
+      await opts.probeLegacy('proxy', probePort, signal)
+      signal.throwIfAborted()
+    }
     if (requireBody || opts.verifyTransferOnConnect) {
       if (typeof opts.probeBody !== 'function') throw new Error('Проверка передачи данных недоступна')
       try {
@@ -479,7 +502,9 @@ async function startSession(job, server, requireBody = false) {
         dataDir, signal, bypassRu: opts.bypassRu, bypassDomains: opts.bypassDomains, directDomains: opts.directDomains,
         onExit: () => unexpectedExit(session, 'tun-exit'),
       })
-      // strict_route is in place. The transition guard would block our TUN probe.
+      // Пока адаптер не получил адрес, оставляем временную защиту на месте.
+      signal.throwIfAborted()
+      const deadline = protectedTun && verifyTun ? await opts.waitForTunAdapter?.(signal) : undefined
       signal.throwIfAborted()
       job.guardTarget = null
       if (protectedTun) {
@@ -490,7 +515,13 @@ async function startSession(job, server, requireBody = false) {
         })
       }
       signal.throwIfAborted()
-      await opts.probeLegacy('tun', httpPort, signal)
+      if (verifyTun) {
+        const slot = requireBody || status === 'reconnecting' ? 'recovery' : 'connect'
+        await opts.probeTun({ signal, slot, transfer: true, deadline })
+        session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
+      } else {
+        await opts.probeLegacy('tun', httpPort, signal)
+      }
     } else {
       protectedProxy = false
       session.proxySet = setProxy('127.0.0.1', httpPort, { bypassRu: opts.bypassRu !== false })

@@ -1,4 +1,7 @@
 const { session } = require('electron')
+const { createHash } = require('node:crypto')
+const { setTimeout: delay } = require('node:timers/promises')
+const { files, BUDGET_MS, STAGGER } = require('./tun-targets')
 
 function whenAborted(signal) {
   return new Promise(resolve => {
@@ -28,7 +31,7 @@ function redirected(res, url) {
   return res.redirected || (res.url && res.url !== url)
 }
 
-async function readCheckFile(res, signal, { url, fileSize, expectedStatus, prefix }) {
+async function readCheckFile(res, signal, { url, fileSize, expectedStatus, prefix, digest }) {
   const reader = res.body?.getReader()
   // Сигнал срабатывает и при завершении попытки. Не ждём зависшего cancel().
   const close = () => {
@@ -43,14 +46,19 @@ async function readCheckFile(res, signal, { url, fileSize, expectedStatus, prefi
   if (redirected(res, url) || html) {
     throw new Error('Вместо контрольного файла получена другая страница')
   }
+  const hash = digest && createHash('sha256')
   let length = 0
   while (reader && length <= fileSize) {
     const { value, done } = await reader.read()
     signal.throwIfAborted()
-    if (done && length === fileSize) return length
+    if (done && length === fileSize) {
+      if (hash && hash.digest('base64') !== digest) throw new Error('Содержимое контрольного файла не совпало')
+      return length
+    }
     if (done || !value.byteLength) break
     length += value.byteLength
-    if (prefix && length >= fileSize) return fileSize
+    if (hash) hash.update(value)
+    if (!hash && prefix && length >= fileSize) return fileSize
   }
   throw new Error('Неверный размер контрольного ответа')
 }
@@ -79,17 +87,17 @@ async function makeCheckFetcher(mode, {
   signal?.throwIfAborted()
   await ses.clearCache()
   signal?.throwIfAborted()
-  return async (url, timeoutMs, { prefix = false } = {}) => {
+  return async (url, timeoutMs, { prefix = false, file } = {}) => {
     signal?.throwIfAborted()
     const options = {
       cache: 'no-store',
       credentials: 'omit',
       headers: { 'Cache-Control': 'no-cache' },
     }
-    if (fileSize) {
+    if (fileSize || file) {
       return withTimeout(signal, timeoutMs, async active => {
         const res = await ses.fetch(url, { ...options, redirect: 'error', signal: active })
-        return readCheckFile(res, active, { url, fileSize, expectedStatus, prefix })
+        return readCheckFile(res, active, { url, fileSize: file?.size || fileSize, expectedStatus, prefix, digest: file?.digest })
       })
     }
     if (expectedStatus === 204) options.redirect = 'error'
@@ -151,7 +159,7 @@ async function probeLegacy(mode, httpPort, signal, slot = 'connect') {
   } catch {
     signal?.throwIfAborted()
     throw new Error(mode === 'tun'
-      ? 'Через VPN-адаптер не проходит трафик. Проверьте настройки сети или выберите «Только браузер».'
+      ? 'Через VPN-адаптер не проходит трафик. Проверьте настройки сети или выберите «Только браузеры».'
       : 'Сервер не отвечает через VPN. Попробуйте другой сервер или обновите подписку.')
   }
 }
@@ -170,4 +178,18 @@ async function probeBody(httpPort, signal, slot = 'watch') {
   })
 }
 
-module.exports = { probeLegacy, probeBody, makeCheckFetcher }
+// Отдельный вход ядра проверяем до переключения маршрутов. На этом этапе
+// тоже нельзя зависеть от одного сайта или считать усечённый файл успехом.
+async function probeTunCore(httpPort, signal, slot = 'connect') {
+  await withProbe('proxy', {
+    partition: 'lipton-tun-core-' + slot, httpPort, signal, expectedStatus: 200,
+  }, BUDGET_MS, async (fetchFile, active) => {
+    await Promise.any(files.map(async (file, i) => {
+      if (i) await delay(STAGGER[i], undefined, { signal: active })
+      active.throwIfAborted()
+      return fetchFile(file.url, BUDGET_MS, { file })
+    }))
+  })
+}
+
+module.exports = { probeLegacy, probeBody, probeTunCore, makeCheckFetcher }

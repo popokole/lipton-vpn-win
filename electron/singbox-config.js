@@ -16,9 +16,11 @@
 
 const path = require('path')
 const { SUBSCRIPTION_DOMAIN } = require('./subscription-manager')
+const { hosts: tunProbeHosts } = require('./tun-targets')
 
 const TUN_INTERFACE = 'LiptonTUN'
-const TUN_ADDRESS = ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
+const TUN_IPV4 = '172.19.0.1'
+const TUN_ADDRESS = [TUN_IPV4 + '/30', 'fdfe:dcba:9876::1/126']
 const DEFAULT_HTTP_PORT = 10809
 
 const DNS_REMOTE = { type: 'https', tag: 'dns-remote', server: '1.1.1.1', path: '/dns-query', detour: 'proxy' }
@@ -249,6 +251,7 @@ function generateSingboxConfig(servers, opts = {}) {
   // dns-local (системный DNS текущей сети) — локальные/корпоративные имена и свои
   // домены в обход (их часто знает только DNS офиса или провайдера).
   const dnsRules = [{ domain_suffix: FORCE_PROXY_DOMAINS, server: 'dns-remote' }]
+  if (mode === 'tun') dnsRules.push({ domain: tunProbeHosts, server: 'dns-remote' })
   dnsRules.push({ domain_suffix: directDomains, server: 'dns-direct' })
   dnsRules.push({ domain_suffix: LOCAL_ZONES, server: 'dns-local' })
   dnsRules.push({ domain_regex: ['^[^.]+$'], server: 'dns-local' }) // имена без точки (роутер, ПК в сети)
@@ -301,6 +304,9 @@ function generateSingboxConfig(servers, opts = {}) {
     { ip_version: 6, action: 'reject' },
     ...(socksPort ? [{ ip_cidr: ['224.0.0.0/4', '255.255.255.255/32', TUN_ADDRESS[0]], action: 'reject' }] : []),
     { ip_is_private: true, outbound: 'direct' },
+    // Успех контрольной загрузки в обход VPN дал бы ложное «Подключено».
+    // Только точные имена и HTTPS через TUN, без изменения правил режима прокси.
+    ...(mode === 'tun' ? [{ inbound: ['tun-in'], domain: tunProbeHosts, network: 'tcp', port: 443, outbound: 'proxy' }] : []),
     { domain_suffix: FORCE_PROXY_DOMAINS, outbound: 'proxy' },
     { domain_suffix: directDomains, outbound: 'direct' },
   ]
@@ -386,5 +392,6 @@ module.exports = {
   FORCE_DIRECT_DOMAINS,
   LOCAL_ZONES,
   TUN_INTERFACE,
+  TUN_IPV4,
   DNS_DIRECT_IP,
 }

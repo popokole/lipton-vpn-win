@@ -2,7 +2,8 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, nativeTheme
 const path = require('path')
 const { powerMonitor, net } = require('electron')
 const { createHealthMonitor, retryable, backupFor } = require('./electron/tunnel-health')
-const { probeLegacy, probeBody, makeCheckFetcher } = require('./electron/traffic-probe')
+const { probeLegacy, probeBody, probeTunCore, makeCheckFetcher } = require('./electron/traffic-probe')
+const { probeTun, waitForTunAdapter } = require('./electron/tun-probe')
 const { measureProfiles } = require('./electron/profile-probes')
 const fs = require('fs')
 
@@ -1738,7 +1739,9 @@ function buildConnectOptions(settings) {
     httpPort: settings.httpPort || 10809,
     dataDir: settingsManager.getDataDir(),
     probeLegacy,
-    probeBody,
+    probeBody: settings.tunMode === false ? probeBody : probeTunCore,
+    probeTun,
+    waitForTunAdapter,
     verifyTransferOnConnect: true,
     online: () => net.isOnline(),
     backup: current => {
@@ -1825,7 +1828,7 @@ async function doAutoConnect(attempt = 0) {
   }
   if (vpnManager.getStatus() !== 'disconnected') return
   sendVpnStatus({ status: vpnManager.isKillSwitchEngaged() ? 'kill-switch' : 'disconnected' })
-  if (attempt < AUTO_CONNECT_RETRY_MS.length && retryable(result.error) && !vpnManager.isKillSwitchEngaged()) {
+  if (attempt < AUTO_CONNECT_RETRY_MS.length && retryable(result.error, result.errorCode) && !vpnManager.isKillSwitchEngaged()) {
     const delay = AUTO_CONNECT_RETRY_MS[attempt]
     console.warn(`[AutoConnect] Не удалось (${result.error}). Повтор через ${delay / 1000} с`)
     autoConnectTimer = setTimeout(() => doAutoConnect(attempt + 1), delay)

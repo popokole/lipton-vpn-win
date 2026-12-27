@@ -68,12 +68,18 @@ async function start(endpoint, socksPort, opts) {
       }
       if (session.started) return
       tail = (tail + message).slice(-2048)
+      // Windows может отказать до назначения адреса. У процесса при этом общий
+      // код выхода 1. Не передаём в интерфейс исходный stderr с параметрами сети.
+      if (/(?:inbound\/tun|configure tun|wintun)[^\r\n]*(?:access (?:is )?denied|elevation|operation not permitted|отказано в доступе|доступ запрещ[её]н)/i.test(tail)) {
+        session.failure = new Error('Windows не разрешила создать VPN-адаптер. Перезапустите Lipton VPN от имени администратора.')
+        return
+      }
       session.started = /sing-box started/.test(tail)
     })
   }
   proc.once('error', error => { session.failure = new Error('Не удалось запустить VPN-адаптер: ' + error.message) })
   proc.once('exit', code => {
-    session.failure = new Error('VPN-адаптер остановился, код: ' + code)
+    session.failure ||= new Error('VPN-адаптер остановился, код: ' + code)
     if (active === session && session.ready) onExit?.()
   })
   try {

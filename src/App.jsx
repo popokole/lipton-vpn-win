@@ -89,6 +89,7 @@ export default function App() {
   const [firstLaunch, setFirstLaunch] = useState(false)
   const [expiryWarning, setExpiryWarning] = useState(null)
   const [connectError, setConnectError] = useState(null)
+  const [tunNotice, setTunNotice] = useState(null)
   const [toasts, setToasts] = useState([])
   const [connectedAt, setConnectedAt] = useState(null)
   const [subView, setSubView] = useState(null)
@@ -106,15 +107,24 @@ export default function App() {
   const lastProbeSession = useRef(null)
   const statusVersion = useRef(0)
   const statusTimer = useRef(null)
-  const invalidateStatus = useCallback(() => {
+  const connectAttempt = useRef(null)
+  const invalidateStatus = useCallback((keepAttempt = false) => {
     clearTimeout(statusTimer.current)
+    if (!keepAttempt) {
+      connectAttempt.current = null
+      setTunNotice(null)
+    }
     return ++statusVersion.current
   }, [])
   useEffect(() => () => { invalidateStatus() }, [invalidateStatus])
   const applyVpnStatus = useCallback(data => {
     setTunnelIssue(data.tunnelIssue || null)
     if (data.qualityOnly) return
-    invalidateStatus()
+    // Kill Switch может прийти до ответа vpnConnect. При сверке после ошибки
+    // отключённое ядро не знает, какой сервер пользователь выбрал для повтора.
+    const keepAttempt = data.status === 'kill-switch' ||
+      (data.status === 'disconnected' && (data.guardWarning || !!connectAttempt.current?.retryId))
+    invalidateStatus(keepAttempt)
     const old = lastProbeSession.current
     if (!old || old.status !== data.status || old.serverId !== data.serverId ||
         (data.connectedAt != null && old.connectedAt !== data.connectedAt)) {
@@ -125,7 +135,7 @@ export default function App() {
     setConnectError(null)
     setVpnStatus(data.status)
     setGuardWarning(!!data.guardWarning)
-    setActiveServerId(data.serverId || null)
+    setActiveServerId(connectAttempt.current?.retryId || data.serverId || null)
     if ('connectedAt' in data) setConnectedAt(data.connectedAt || null)
   }, [invalidateStatus])
 
@@ -239,6 +249,7 @@ export default function App() {
   }, [])
 
   const handleLogout = useCallback(async () => {
+    invalidateStatus()
     await window.api.authLogout()
     setSubscriptions([])
     setActiveServerId(null)
@@ -247,7 +258,7 @@ export default function App() {
     setGate(null)
     setAuthed(false)
     refreshGuest()
-  }, [refreshGuest])
+  }, [refreshGuest, invalidateStatus])
 
   // Пробный доступ запущен из знакомства — входим в приложение гостем.
   const handleGuest = useCallback(async () => {
@@ -343,19 +354,35 @@ export default function App() {
   const startConnection = useCallback(async (targetId) => {
     if (!targetId) return
     const version = invalidateStatus()
+    connectAttempt.current = { version }
     setActiveServerId(targetId)
     setConnectError(null)
     setVpnStatus('connecting')
     const result = await window.api.vpnConnect(targetId).catch(() => ({ success: false }))
-    if (version !== statusVersion.current || result?.success) return
+    if (result?.success || connectAttempt.current?.version !== version) return
+    const isTunError = ['TUN_ROUTE', 'TUN_HTTPS', 'TUN_DNS', 'TUN_TRANSFER'].includes(result?.errorCode) ||
+      /VPN-адаптер/i.test(result?.error)
+    const tunError = isTunError ? result.error || 'Не удалось проверить VPN-адаптер.' : null
     if (result?.cancelled || result?.keptPrevious) {
+      if (version !== statusVersion.current) return
       const current = await window.api.vpnStatus().catch(() => null)
       if (version !== statusVersion.current) return
       if (current) {
         applyVpnStatus(current)
-        if (result.keptPrevious) addToast('Сервер недоступен. Сохранено предыдущее подключение', 'error')
+        if (result.cancelled) return
+        if (tunError) setTunNotice({ message: tunError, keptPrevious: true })
+        else addToast('Сервер недоступен. Сохранено предыдущее подключение', 'error')
         return
       }
+      if (result.cancelled && tunError) {
+        setVpnStatus('disconnected')
+        return
+      }
+    }
+    if (tunError) {
+      connectAttempt.current.retryId = targetId
+      setActiveServerId(targetId)
+      setTunNotice({ message: tunError })
     }
     showConnectError(version, result?.error, 5000)
   }, [invalidateStatus, showConnectError, applyVpnStatus, addToast])
@@ -537,6 +564,13 @@ export default function App() {
   }
 
   const notices = []
+  if (tunNotice) {
+    notices.push({
+      id: 'tun-error', tone: 'error', icon: 'alert',
+      title: tunNotice.keptPrevious ? 'Сохранено предыдущее подключение' : 'Не удалось включить «Весь трафик»',
+      sub: tunNotice.message, onClose: () => setTunNotice(null),
+    })
+  }
   if (guardWarning) {
     notices.push({ id: 'guard-failed', tone: 'warn', icon: 'shieldOff', title: 'Не удалось проверить Kill Switch', sub: 'Трафик может идти вне VPN. Переподключитесь.' })
   }
