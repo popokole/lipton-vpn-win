@@ -9,6 +9,7 @@ const test = require('node:test')
 const { parseUri, parseSubscriptionServers } = require('../electron/subscription-manager')
 const { generateConfig } = require('../electron/xray-config')
 const { generateSingboxConfig } = require('../electron/singbox-config')
+const { detectVpnConflict, vpnConflictMessage } = require('../electron/vpn-conflict')
 
 const server = { protocol: 'vless', uuid: 'test', address: 'example.com', port: 443 }
 
@@ -18,6 +19,7 @@ async function withManager(run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lipton-legacy-test-'))
   const calls = []
   const mock = {
+    interfaces: () => ({}),
     children: [],
     firewall: {
       prepare: async () => { calls.push('prepare'); return true },
@@ -49,9 +51,14 @@ async function withManager(run) {
       return child
     },
   }
+  const detect = () => detectVpnConflict({ platform: 'win32', networkInterfaces: mock.interfaces })
   delete require.cache[filename]
   Module._load = function (id, parent, ...args) {
     if (parent?.filename === filename) {
+      if (id === './vpn-conflict') return {
+        detectVpnConflict: detect,
+        vpnConflictMessage: (code, before, _, reason) => vpnConflictMessage(code, before, detect(), reason),
+      }
       if (id === 'child_process') return { spawn: (...params) => mock.spawn(...params) }
       if (id === './tun-manager') return mock.tun
       if (id === './firewall-guard') return mock.firewall
@@ -163,6 +170,59 @@ test('Xray TUN: watch recovers from blocked 204 sites, a truncated transfer forc
     assert.deepEqual(await manager.checkTunnel(), { ok: true })
     assert.deepEqual(calls, ['watch-true', 'old-proxy', 'body-watch-core'])
     assert.equal(manager.getStatus(), 'connected')
+  }))
+
+test('Xray TUN: WARP present before startup only, no leakage to logs or the next attempt', t =>
+  withManager(async (manager, { mock, dataDir, calls }) => {
+    const logs = []
+    for (const method of ['log', 'warn']) t.mock.method(console, method, (...args) => logs.push(args.join(' ')))
+    let up = true
+    mock.interfaces = () => up ? { 'Cloudflare WARP #42': [{ address: '192.0.2.111' }] } : {}
+    mock.tun.start = async () => { up = false }
+    const opts = verifiedTun(dataDir, calls, {
+      probeTun: async () => { throw Object.assign(Error('probe details'), { code: 'TUN_DNS', reason: 'timeout' }) },
+    })
+    const failed = await manager.connect(server, opts)
+    assert.equal(failed.errorCode, 'TUN_DNS')
+    assert.match(failed.error, /DNS истекло.*Возможен конфликт с Cloudflare WARP.*Отключите WARP.*повторите/)
+    assert.match(logs.join(' '), /TUN_DNS warp pre-connect/)
+    assert.doesNotMatch(logs.join(' ') + failed.error, /#42|192\.0\.2|example\.com|probe details/)
+    assert.deepEqual(await manager.connect(server, opts), { success: false, errorCode: 'TUN_DNS', error: 'probe details' })
+  }))
+
+test('Xray TUN: another VPN never blocks startup, and a failed switch keeps the previous server', () =>
+  withManager(async (manager, { mock, dataDir, calls }) => {
+    mock.interfaces = () => ({ WireGuard: [{ address: '10.5.0.2' }] })
+    assert.deepEqual(await manager.connect({ ...server, id: 'A' }, verifiedTun(dataDir, calls)), { success: true })
+    assert.deepEqual(calls, ['body-connect', 'tun start', 'connect-true'])
+    const result = await manager.connect({ ...server, id: 'B' }, verifiedTun(dataDir, calls, {
+      probeBody: async () => { throw Error('timeout') },
+    }))
+    assert.equal(result.errorCode, 'TUN_CONFLICT')
+    assert.match(result.error, /Отключите другой VPN/)
+    assert.equal(result.keptPrevious, true)
+    assert.equal(manager.currentServer().id, 'A')
+    assert.equal(manager.getStatus(), 'connected')
+  }))
+
+test('Xray: proxy, unrelated TUN startup errors and cancellation do not blame WARP', () =>
+  withManager(async (manager, { mock, dataDir, calls }) => {
+    let reads = 0
+    mock.interfaces = () => { reads++; return { CloudflareWARP: [{ address: '10.0.0.3' }] } }
+    const failed = await manager.connect(server, { dataDir, probeLegacy: async () => { throw Error('proxy') } })
+    assert.deepEqual(failed, { success: false, error: 'proxy' })
+    assert.equal(reads, 0)
+    mock.tun.start = async () => { throw Error('access denied') }
+    const denied = await manager.connect(server, verifiedTun(dataDir, calls))
+    assert.deepEqual(denied, { success: false, error: 'access denied' })
+    mock.tun.start = async () => {}
+    const cancelled = await manager.connect(server, verifiedTun(dataDir, calls, {
+      probeTun: async () => {
+        manager.disconnect()
+        throw Object.assign(Error('late'), { code: 'TUN_ROUTE' })
+      },
+    }))
+    assert.deepEqual(cancelled, { success: false, error: 'Подключение отменено' })
   }))
 
 test('Xray TUN: route error is preserved without switching to proxy', () =>

@@ -172,14 +172,69 @@ test('TUN: stalled first source does not prevent success of an independent file'
   assert.equal(f.calls.length, 2)
 })
 
+test('TUN: a stalled body plus two DNS failures triggers a verified retry on a new address', async t => {
+  const f = fixture(t)
+  const second = '104.16.132.230'
+  f.resolve = async name => {
+    if (name !== new URL(files[0].url).hostname) throw Error('DNS')
+    return [{ address }, { address }, { address: second }]
+  }
+  f.receive = (target, ip, signal, onBody) => {
+    onBody()
+    return ip === second ? ok() : pending()
+  }
+  const result = f.run()
+  await tick()
+  await f.advance(5499)
+  assert.equal(f.lookups.length, 3)
+  assert.equal(f.calls.length, 1)
+  await f.advance(1)
+  await result
+  assert.deepEqual(f.calls.map(c => c.ip), [address, second])
+  assert.deepEqual(f.routes.slice(-2), [second, second])
+  assert.ok(f.calls.every(c => c.signal.aborted))
+  await f.advance(12000)
+  assert.equal(f.lookups.length, 4)
+})
+
+test('TUN: repeated stalls stay within one deadline and report transfer timeout', async t => {
+  const f = fixture(t)
+  f.receive = (target, ip, signal, onBody) => { onBody(); return pending() }
+  const result = assert.rejects(f.run(), { code: 'TUN_TRANSFER', reason: 'timeout', message: /время загрузки/ })
+  await tick()
+  await f.advance(5500)
+  await f.advance(3200)
+  assert.equal(f.calls.length, 6)
+  await f.advance(3300)
+  await result
+  assert.ok(f.calls.every(c => c.signal.aborted))
+  assert.equal(f.log.mock.calls[0].arguments.at(-1), 2)
+})
+
+test('TUN: cancellation stops the retry and original requests together', async t => {
+  const f = fixture(t)
+  const controller = new AbortController()
+  f.receive = pending
+  const p = assert.rejects(f.run({ signal: controller.signal, transfer: false }), { name: 'AbortError' })
+  await tick()
+  await f.advance(5500)
+  assert.deepEqual(f.calls.map(c => c.target), [...quick, files[0]])
+  controller.abort()
+  await p
+  await f.advance(12000)
+  assert.equal(f.calls.length, 4)
+  assert.ok(f.calls.every(c => c.signal.aborted))
+  assert.equal(f.log.mock.callCount(), 0)
+})
+
 test('TUN: late success is allowed past five seconds, up to the shared budget', async t => {
   const f = fixture(t)
   const slow = Promise.withResolvers()
-  f.receive = () => slow.promise
+  f.receive = () => f.calls.length === 1 ? slow.promise : pending()
   const p = f.run({ slot: 'connect' })
   await tick()
   await f.advance(11500)
-  assert.equal(f.calls.length, 3)
+  assert.equal(f.calls.length, 4)
   slow.resolve()
   await p
   assert.equal(f.log.mock.callCount(), 0)

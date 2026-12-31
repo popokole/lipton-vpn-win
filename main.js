@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, nativeTheme
 const path = require('path')
 const { powerMonitor, net } = require('electron')
 const { createHealthMonitor, retryable, backupFor } = require('./electron/tunnel-health')
+const { watchWindowsRoutes } = require('./electron/windows-route-watcher')
 const { probeLegacy, probeBody, probeTunCore, makeCheckFetcher } = require('./electron/traffic-probe')
 const { probeTun, waitForTunAdapter } = require('./electron/tun-probe')
 const { measureProfiles } = require('./electron/profile-probes')
@@ -34,13 +35,16 @@ let activeCore = null
 let connectionCommand = 0
 let pingQueue = Promise.resolve()
 let pingAbort = new AbortController()
+let lastNetwork = null
 const health = createHealthMonitor({
   getCore: () => activeCore,
+  watchRoutes: process.platform === 'win32' ? watchWindowsRoutes : null,
   online: () => net.isOnline(),
   onQuality: tunnelIssue => sendToWindow('vpn:status-update', { qualityOnly: true, tunnelIssue }),
 })
 function resetProbes() {
   health.stop()
+  lastNetwork = null
   pingAbort.abort()
   pingAbort = new AbortController()
   lastExposure = null
@@ -1894,14 +1898,17 @@ app.whenReady().then(async () => {
   ipcMain.on('vpn:network-changed', networkChanged)
   // Wi-Fi to Ethernet can leave navigator.onLine true throughout the switch.
   const { networkInterfaces } = require('os')
-  let lastNetwork = ''
   setInterval(() => {
     if (vpnManager.getStatus() !== 'connected') return
     let interfaces
     try { interfaces = networkInterfaces() } catch { return }
-    const fingerprint = Object.values(interfaces).flat().filter(i => !i.internal && i.family === 'IPv4')
-      .map(i => i.address).sort().join(',')
-    if (lastNetwork && lastNetwork !== fingerprint) networkChanged()
+    const fingerprint = Object.entries(interfaces).flatMap(([name, addresses]) =>
+      (addresses || []).filter(i => !i.internal && i.family === 'IPv4')
+        .map(i => name + '/' + i.address + '/' + i.netmask)).sort().join(',')
+    if (lastNetwork !== null && lastNetwork !== fingerprint) {
+      if (activeCore?.getMode() === 'tun') health.routeChanged()
+      else networkChanged()
+    }
     lastNetwork = fingerprint
   }, 10000).unref()
   try {

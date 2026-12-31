@@ -4,6 +4,7 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { assertTunRoute, hasTunAddress } = require('./tun-route')
 const { download, tunError, messages } = require('./tun-transfer')
 const { files, quick, BUDGET_MS, STAGGER } = require('./tun-targets')
+const RETRY_AFTER_MS = 5500
 
 // Не обращаемся к локальным адресам, даже если сеть вернула их на публичное имя.
 // Иначе ответ от DNS-заглушки мог бы уйти через правило для локальной сети.
@@ -27,7 +28,7 @@ async function resolveTarget(url, round, signal) {
     throw tunError('TUN_DNS', error?.code === 'ENOTFOUND' ? 'not-found' : 'lookup')
   }
   signal.throwIfAborted()
-  const addresses = list.map(record => record.address).filter(isPublic)
+  const addresses = [...new Set(list.map(record => record.address).filter(isPublic))]
   if (!addresses.length) throw tunError('TUN_DNS', 'no-public-ip')
   return addresses[round % addresses.length]
 }
@@ -89,8 +90,8 @@ function diagnosis(states, timeout = false) {
   // Учитываем самый дальний достигнутый этап текущей серии. Не пишем в лог
   // адреса, исходные ошибки, URL и имена из пользовательской подписки.
   for (const code of ['TUN_TRANSFER', 'TUN_HTTPS', 'TUN_DNS', 'TUN_ROUTE']) {
-    const state = states.find(s => s.code === code)
-    if (state) return tunError(code, timeout ? 'timeout' : reasons.has(state.reason) ? state.reason : 'failed')
+    const state = states.find(s => s.code === code && !s.reason) || states.find(s => s.code === code)
+    if (state) return tunError(code, reasons.has(state.reason) ? state.reason : timeout ? 'timeout' : 'failed')
   }
   return tunError('TUN_ROUTE', timeout ? 'timeout' : 'failed')
 }
@@ -121,6 +122,13 @@ async function probeTun({ signal: parent, slot = 'connect', transfer = true, dea
   const stopped = new Promise((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true })
   })
+  function startRound() {
+    const round = rounds++
+    const targets = transfer || round > 0 ? files : quick
+    const batch = targets.map(() => ({}))
+    states.push(...batch)
+    return Promise.any(targets.map((target, i) => checkPath(target, round, i, batch[i], signal)))
+  }
   async function check() {
     // Общий предел охватывает появление маршрута, DNS, HTTPS и чтение до EOF.
     // Первый источник может отвечать все 12 секунд, резерв не ждёт его таймаута.
@@ -128,17 +136,33 @@ async function probeTun({ signal: parent, slot = 'connect', transfer = true, dea
       states = []
       await waitForTun(signal)
       signal.throwIfAborted()
-      const round = rounds++
-      // Если не доступны быстрые пробы, подтверждаем связь полным файлом.
-      const targets = transfer || round > 0 ? files : quick
-      states = targets.map(() => ({}))
+      let retryTimer
       try {
-        await Promise.any(targets.map((target, i) => checkPath(target, round, i, states[i], signal)))
+        const active = startRound()
+        if (rounds < 3) {
+          // Один зависший ответ не должен удерживать всю серию до конца бюджета.
+          // Медленный оригинал всё ещё может выиграть. Повтор заново проверяет
+          // маршрут и DNS, по возможности с другим IP, и всегда требует файл.
+          const stalled = new Promise(resolve => {
+            retryTimer = setTimeout(() => resolve(true), RETRY_AFTER_MS)
+          })
+          if (await Promise.race([active.then(() => false), stalled, stopped])) {
+            const retry = waitForTun(signal).then(() => {
+              signal.throwIfAborted()
+              return startRound()
+            })
+            await Promise.any([active, retry])
+          }
+        } else {
+          await active
+        }
         return
       } catch {
         signal.throwIfAborted()
         if (rounds >= 3) throw diagnosis(states)
         await delay(450, undefined, { signal })
+      } finally {
+        clearTimeout(retryTimer)
       }
     }
   }

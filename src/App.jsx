@@ -360,7 +360,7 @@ export default function App() {
     setVpnStatus('connecting')
     const result = await window.api.vpnConnect(targetId).catch(() => ({ success: false }))
     if (result?.success || connectAttempt.current?.version !== version) return
-    const isTunError = ['TUN_ROUTE', 'TUN_HTTPS', 'TUN_DNS', 'TUN_TRANSFER'].includes(result?.errorCode) ||
+    const isTunError = ['TUN_ROUTE', 'TUN_HTTPS', 'TUN_DNS', 'TUN_TRANSFER', 'TUN_CONFLICT'].includes(result?.errorCode) ||
       /VPN-адаптер/i.test(result?.error)
     const tunError = isTunError ? result.error || 'Не удалось проверить VPN-адаптер.' : null
     if (result?.cancelled || result?.keptPrevious) {

@@ -69,6 +69,11 @@ function fixture(t) {
     })
   }
   const mocks = {
+    './vpn-conflict': {
+      detectVpnConflict: () => state.conflict || null,
+      vpnConflictMessage: (code, before, _, reason) =>
+        require('../electron/vpn-conflict').vpnConflictMessage(code, before, state.conflict || null, reason),
+    },
     fs: {
       existsSync: () => true, mkdirSync() {},
       writeFileSync: (file, data) => files.set(file, data), unlinkSync: file => files.delete(file),
@@ -232,6 +237,18 @@ for (const code of ['TUN_DNS', 'TUN_ROUTE', 'TUN_HTTPS', 'TUN_TRANSFER']) {
     assert.notEqual(state.child.exitCode, null)
   })
 }
+
+test('sing-box remembers WARP even if it disappears during TUN setup', async t => {
+  const { state, connect } = fixture(t)
+  state.conflict = 'warp'
+  state.probe = () => {
+    state.conflict = null
+    throw Object.assign(tunError('TUN_TRANSFER'), { reason: 'timeout' })
+  }
+  const result = await connect()
+  assert.equal(result.errorCode, 'TUN_TRANSFER')
+  assert.match(result.error, /время загрузки.*Cloudflare WARP/)
+})
 
 test('неизвестная ошибка проверки не отдаёт технические данные', async t => {
   const { state, connect } = fixture(t)

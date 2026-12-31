@@ -9,8 +9,34 @@ const messages = {
   TUN_TRANSFER: 'VPN-адаптер подключён, но контрольный файл не загрузился целиком. Попробуйте другой сервер.',
 }
 
+const details = {
+  TUN_ROUTE: {
+    adapter: 'VPN-адаптер LiptonTUN не получил адрес. Повторите подключение.',
+    socket: 'Windows выбрала другой сетевой путь. Проверьте, какой VPN-адаптер активен.',
+    unreachable: 'Пропал маршрут через VPN-адаптер. Проверьте подключение к сети.',
+  },
+  TUN_DNS: {
+    'no-public-ip': 'VPN-адаптер запущен, но DNS не вернул публичный адрес для проверки.',
+    timeout: 'VPN-адаптер запущен. Время ожидания ответа DNS истекло.',
+  },
+  TUN_HTTPS: {
+    certificate: 'VPN-адаптер запущен, но сертификат проверочного сайта не прошёл проверку.',
+    timeout: 'VPN-адаптер запущен. Время ожидания ответа HTTPS истекло.',
+    response: 'VPN-адаптер получил неожиданный ответ HTTPS. Проверьте, нужен ли вход в сеть Wi-Fi.',
+  },
+  TUN_TRANSFER: {
+    timeout: 'VPN-адаптер получил начало ответа, но время загрузки контрольного файла истекло. Попробуйте другой сервер.',
+    content: 'VPN-адаптер получил файл с неверной контрольной суммой. Подключение отклонено.',
+    length: 'VPN-адаптер получил неожиданный размер или формат контрольного файла.',
+    truncated: 'VPN-адаптер получил только часть контрольного файла. Попробуйте другой сервер.',
+    reset: 'При загрузке контрольного файла через VPN-адаптер соединение было сброшено.',
+  },
+}
+
 function tunError(code, reason) {
-  return Object.assign(new Error(messages[code]), { code, reason })
+  const specific = details[code]
+  const message = specific && Object.hasOwn(specific, reason) ? specific[reason] : messages[code]
+  return Object.assign(new Error(message), { code, reason })
 }
 
 // Не переносим в журнал URL, адреса, данные сертификата и текст системных ошибок.

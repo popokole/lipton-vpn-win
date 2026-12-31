@@ -45,6 +45,7 @@ const PROBE_TIMEOUT_MS = 6000
 const PING_URL = 'https://cp.cloudflare.com/generate_204'
 const PING_TIMEOUT_MS = 5000
 const DOWNLOAD_INTERVAL = 300_000
+const { detectVpnConflict, vpnConflictMessage } = require('./vpn-conflict')
 const TUN_ERRORS = new Set(['TUN_TRANSFER', 'TUN_ROUTE', 'TUN_DNS', 'TUN_HTTPS'])
 
 const st = {
@@ -374,7 +375,7 @@ async function checkCore(session, signal, slot) {
 
 // Проверка идёт через системные маршруты. Не запускаем её без живого TUN
 // или под блокировкой и не принимаем ответ после смены процесса.
-async function checkTunPath(session, signal, slot, transfer = true, deadline) {
+async function checkTunPath(session, signal, slot, transfer = true, deadline, before) {
   const proc = st.proc
   const ready = () => !signal.aborted && proc && proc === st.proc &&
     proc.exitCode == null && proc.signalCode == null && !firewall.isActive()
@@ -393,8 +394,10 @@ async function checkTunPath(session, signal, slot, transfer = true, deadline) {
     }
   } catch (err) {
     const errorCode = TUN_ERRORS.has(err?.code) ? err.code : 'TUN_HTTPS'
-    const error = TUN_ERRORS.has(err?.code) && typeof err.message === 'string' && err.message.includes('VPN-адаптер')
-      ? err.message : 'Через VPN-адаптер не проходит трафик'
+    const hint = !signal.aborted && (slot === 'connect' || slot === 'switch') &&
+      vpnConflictMessage(err?.code, before, undefined, err?.reason)
+    const error = hint || (TUN_ERRORS.has(err?.code) && typeof err.message === 'string' && err.message.includes('VPN-адаптер')
+      ? err.message : 'Через VPN-адаптер не проходит трафик')
     return { ok: false, reason: errorCode === 'TUN_TRANSFER' ? 'body' : 'tunnel', errorCode, error }
   } finally {
     if (abort) signal.removeEventListener('abort', abort)
@@ -716,7 +719,7 @@ async function handoffTun(session, { protect, lock }) {
   session.handoff = { protect }
 }
 
-async function switchServer(session, gen, request) {
+async function switchServer(session, gen, request, before) {
   const previous = st.session
   const prevTag = st.selectedTag
   const active = previous.controller.signal
@@ -731,7 +734,7 @@ async function switchServer(session, gen, request) {
     if (![200, 204].includes(r.status) && !signal.aborted) return null
     const core = await checkCore(session, signal, 'switch')
     const tun = core.ok && !signal.aborted && hasTunProbe(session)
-      ? await checkTunPath(session, signal, 'switch') : null
+      ? await checkTunPath(session, signal, 'switch', true, undefined, before) : null
     if (active.aborted) return cancelled
     if (core.ok && !signal.aborted && (!tun || tun.ok)) {
       if (tun) session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
@@ -770,6 +773,7 @@ async function switchServer(session, gen, request) {
 }
 
 async function doConnect(server, opts, request) {
+  const before = request ? detectVpnConflict() : null
   const exe = findSingbox()
   const gen0 = st.gen
   const mode = opts.tunMode ? 'tun' : 'proxy'
@@ -816,7 +820,7 @@ async function doConnect(server, opts, request) {
 
   // ── Смена сервера на лету: тот же конфиг, другой выбранный outbound ──
   if (running && st.status === 'connected' && key === st.key && workDir === st.workDir) {
-    const result = await switchServer(session, gen, request)
+    const result = await switchServer(session, gen, request, before)
     if (result) return result
     if (st.gen !== gen0 || request?.aborted) return cancelled
     console.warn('[VPN] Не удалось переключить сервер через API, перезапуск ядра')
@@ -897,7 +901,7 @@ async function doConnect(server, opts, request) {
     // TUN: правило остаётся выключенным — на случай падения ядра.
     const released = proxyOk && !!st.proc && await changeFirewall(() => mode === 'tun' ? firewall.disable() : firewall.remove())
     if (stale() || request?.aborted) return bail()
-    const tun = released && verifyTun ? await checkTunPath(session, r.signal, 'connect', true, r.deadline) : null
+    const tun = released && verifyTun ? await checkTunPath(session, r.signal, 'connect', true, r.deadline, before) : null
     if (stale() || request?.aborted) return bail()
     if (released && st.proc && (!tun || (tun.ok && !r.signal.aborted))) {
       if (tun) session.nextDownload = Date.now() + DOWNLOAD_INTERVAL

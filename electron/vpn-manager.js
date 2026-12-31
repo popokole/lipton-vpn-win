@@ -8,6 +8,7 @@ const firewall = require('./firewall-guard')
 const { setTimeout: delay } = require('timers/promises')
 const { waitOnline } = require('./tunnel-health')
 const tunManager = require('./tun-manager')
+const { detectVpnConflict, vpnConflictMessage } = require('./vpn-conflict')
 
 const DOWNLOAD_INTERVAL = 300000
 
@@ -391,7 +392,7 @@ function connect(server, opts = {}) {
     } catch (error) {
       if (job !== intent) return { success: false, error: 'Подключение отменено' }
       const failure = { success: false, error: error.message }
-      if (/^TUN_(ROUTE|DNS|HTTPS|TRANSFER)$/.test(error.code)) failure.errorCode = error.code
+      if (/^TUN_(ROUTE|DNS|HTTPS|TRANSFER|CONFLICT)$/.test(error.code)) failure.errorCode = error.code
       if (previous && previous.server.id !== server.id) {
         job.server = previous.server
         job.opts = previous.opts
@@ -414,6 +415,7 @@ async function startSession(job, server, requireBody = false) {
   const { opts } = job
   const controller = new AbortController()
   const signal = AbortSignal.any([controller.signal, job.controller.signal])
+  const before = opts.tunMode && !signal.aborted ? detectVpnConflict() : null
   try {
     signal.throwIfAborted()
     const xrayPath = findXray()
@@ -462,7 +464,7 @@ async function startSession(job, server, requireBody = false) {
     }
     fs.mkdirSync(path.dirname(configPath), { recursive: true })
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
-    console.log(`[VPN] Подключение к ${server.remark || server.address} через Xray (${mode})`)
+    console.log(`[VPN] Подключение через Xray (${mode})`)
 
     const proc = spawn(xrayPath, ['-config', configPath], {
       env: { ...process.env, XRAY_LOCATION_ASSET: geoDir },
@@ -492,7 +494,9 @@ async function startSession(job, server, requireBody = false) {
         await opts.probeBody(probePort, signal, requireBody ? 'recovery' : 'connect')
       } catch {
         signal.throwIfAborted()
-        throw new Error('Сервер не отвечает при загрузке данных')
+        const failure = new Error('Сервер не отвечает при загрузке данных')
+        if (mode === 'tun') failure.code = 'TUN_CORE'
+        throw failure
       }
       signal.throwIfAborted()
       session.nextDownload = Date.now() + DOWNLOAD_INTERVAL
@@ -541,7 +545,12 @@ async function startSession(job, server, requireBody = false) {
     console.log(`[VPN] Подключено (${mode})`)
   } catch (error) {
     if (intent && active && job.protect && !protectedTun && !protectedProxy) guard(active, intent)
+    const message = opts.tunMode && !signal.aborted && vpnConflictMessage(error?.code, before, undefined, error?.reason)
     await stopSession()
+    if (message) {
+      const code = error.code === 'TUN_CORE' ? 'TUN_CONFLICT' : error.code
+      throw Object.assign(new Error(message), { code })
+    }
     throw error
   }
 }

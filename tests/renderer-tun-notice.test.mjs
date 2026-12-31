@@ -55,7 +55,7 @@ function renderer() {
   return { api, render, errors, timers, connects }
 }
 
-for (const errorCode of ['TUN_ROUTE', 'TUN_DNS', 'TUN_HTTPS', 'TUN_TRANSFER', undefined]) {
+for (const errorCode of ['TUN_ROUTE', 'TUN_DNS', 'TUN_HTTPS', 'TUN_TRANSFER', 'TUN_CONFLICT', undefined]) {
   test(`Полный текст на странице серверов и повтор с выбранным сервером — ${errorCode || 'по тексту'}`, async () => {
     const { api, render, errors, timers, connects } = renderer()
     const error = errorCode ? message : 'Через VPN-адаптер не проходит трафик. ' + message

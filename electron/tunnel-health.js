@@ -1,38 +1,73 @@
 const { setTimeout: delay } = require('timers/promises')
+const ROUTE_COOLDOWN = 15000
 
 // One scheduler for both cores. A wake or network event supersedes an old sample.
 // Never send a direct probe to decide whether to restart a protected session.
-function createHealthMonitor({ getCore, online, onQuality, interval = 45000, retry = 3000 }) {
+function createHealthMonitor({ getCore, online, onQuality, watchRoutes, interval = 45000, retry = 3000 }) {
   let timer, controller, failures = 0, lastSample = 0
   let issue = null, verifyPath = false
+  let watcher, paused = false, routePending = false, lastVerified = -Infinity
   function report(next) {
     if (issue === next) return
     issue = next
     onQuality?.(next)
   }
-  function pause() {
+  function cancelSample() {
     clearTimeout(timer)
     controller?.abort()
     controller = null
     failures = 0
     lastSample = 0
+    routePending = false
+  }
+  function pause() {
+    paused = true
+    cancelSample()
+    const old = watcher
+    watcher = null
+    old?.stop?.()
+    lastVerified = -Infinity
   }
   function stop() {
     pause()
     verifyPath = false
     issue = null
   }
-  function schedule(ms = interval) {
+  function arm(ms) {
     clearTimeout(timer)
     timer = setTimeout(sample, ms)
     timer.unref?.()
   }
+  function schedule(ms = interval) {
+    paused = false
+    const core = getCore()
+    if (watchRoutes && !watcher && core?.getStatus() === 'connected' && core.getMode?.() === 'tun') {
+      const owner = watcher = {}
+      try {
+        owner.stop = watchRoutes(() => {
+          if (watcher === owner && getCore() === core && core.getMode() === 'tun') routeChanged()
+        })
+      } catch { /* Adapter changes and periodic checks remain available. */ }
+    }
+    if (!routePending) arm(ms)
+  }
   function changed() {
-    pause()
+    cancelSample()
     verifyPath = true
     schedule(retry)
   }
+  function routeChanged() {
+    if (paused || routePending || getCore()?.getStatus() !== 'connected') return
+    cancelSample()
+    verifyPath = true
+    // Coalesce route and address signals without indefinitely deferring the
+    // first probe. Limit repeated downloads after a successfully verified handoff.
+    routePending = true
+    const elapsed = Math.max(0, Date.now() - lastVerified)
+    arm(Math.max(retry, ROUTE_COOLDOWN - elapsed))
+  }
   async function sample() {
+    routePending = false
     const core = getCore()
     if (!core || controller || core.getStatus() !== 'connected') return
     const run = controller = new AbortController()
@@ -56,6 +91,7 @@ function createHealthMonitor({ getCore, online, onQuality, interval = 45000, ret
         failures = 0
         report('offline')
       } else if (result?.ok) {
+        if (verifyPath) lastVerified = Date.now()
         verifyPath = false
         failures = 0
         report(null)
@@ -69,15 +105,15 @@ function createHealthMonitor({ getCore, online, onQuality, interval = 45000, ret
     } finally {
       if (controller === run) {
         controller = null
-        if (core === getCore() && core.getStatus() === 'connected') schedule(failures || issue ? retry : interval)
+        if (core === getCore() && core.getStatus() === 'connected') arm(failures || issue || verifyPath ? retry : interval)
       }
     }
   }
   return {
-    stop, pause, changed, schedule, sample,
+    stop, pause, changed, routeChanged, schedule, sample,
     issue: () => issue,
     hint() {
-      if (!controller && !failures && Date.now() - lastSample > 10000) schedule(0)
+      if (!paused && !controller && !verifyPath && !failures && Date.now() - lastSample > 10000) arm(0)
     },
   }
 }
