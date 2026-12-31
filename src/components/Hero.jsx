@@ -1,6 +1,7 @@
 import { ActionButton, LinkButton } from './ui/Pressables'
 import { Aurora, Capsule, Dot, Icon, Flag } from './ui'
 import ConnectButton from './ConnectButton'
+import Snowfall from './Snowfall'
 import { connectionLabel, fmtClock } from '../lib/plan.mjs'
 import { cleanRemark, flagCode, isAutoBalance } from '../lib/servers.mjs'
 import { useNow } from '../lib/time.js'
@@ -60,6 +61,7 @@ export default function Hero({
     <section className="hero ui-rise" aria-label="Состояние подключения" style={{ '--i': 0 }}>
       <Aurora variant="hero" palette={palette} />
       <div className="hero-fade" aria-hidden="true" />
+      <Snowfall />
 
       <div className="hero-chips">
         <Capsule tone="accent" icon={<Icon name="layers" size={12} stroke={2} />}>
